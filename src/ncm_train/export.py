@@ -1,0 +1,417 @@
+"""Export trained models in the layout of the official checkpoints.
+
+    <out>/tokenizer.pt     {"model": state_dict, "inference": {"config": {pre_tokenizer, vqvae}}}
+    <out>/generator.pt     {"model": state_dict, "inference": {"level0_unigram": probabilities,
+                                                               "config": {model, generation, checkpoints},
+                                                               "tokenizer_fingerprint": hash}}
+    <out>/config.yaml      the upstream model config (task, checkpoints, data, model, tokenizer, generation)
+    <out>/generation.yaml  a config for upstream `generate.py` that points at config.yaml
+    <out>/<pre-tokenizer files>, e.g. the BPE vocabulary and merges
+
+`tokenizer_fingerprint` is the one key the official files do not have: a hash of the weights of the
+tokenizer the generator was trained on. Upstream ignores it; `ncm-train check` and the export use it
+to refuse a `tokenizer.pt` / `generator.pt` pair that does not belong together.
+
+A generator export needs the tokenizer the run was trained on. It is taken from `--tokenizer` when
+given, else from the export directory, else from the path the run recorded (absolute), the path
+relative to the training directory it recorded, or the run config's `tokenizer.path` (both from the
+current directory), whichever first holds those weights. A run trained in a container (Modal) records
+a container path; then one of the others, or `--tokenizer`, finds it.
+
+Upstream `generate.py --config configs/generation/<task>.yaml --checkpoint-dir <out>` then runs on the
+result unchanged, as long as the architecture is the one that upstream config describes. For any other
+architecture use `generate.py --config <out>/generation.yaml`; that file names the export directory
+by its absolute path, so after copying or moving the export pass `--checkpoint-dir` as well.
+
+Every export is staged: all files are written under temporary names first and renamed into place
+only when everything is there. A failure while they are written leaves the directory as it was. The
+renames then happen one after another and are not one atomic step: if one of them fails (a file
+locked by another program, say) the export stops, removes its temporary files and names the files it
+had already replaced.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from omegaconf import OmegaConf
+
+from ncm_train.checkpoint import atomic_save, latest_checkpoint, load_checkpoint, state_fingerprint
+from ncm_train.upstream import build_generator, build_vqvae, use_upstream, warn_if_other_commit
+
+TOKENIZER_FILE = "tokenizer.pt"
+GENERATOR_FILE = "generator.pt"
+CONFIG_FILE = "config.yaml"
+GENERATION_FILE = "generation.yaml"
+UNIGRAM_REFERENCE = f"{GENERATOR_FILE}:inference.level0_unigram"
+FINGERPRINT_KEY = "tokenizer_fingerprint"
+# Where a generator run's tokenizer was, relative to the working directory of training (newer runs).
+RELATIVE_PATH_KEY = "tokenizer_relative_path"
+STAGED_SUFFIX = ".staged"
+# The pre-tokenizer settings upstream rewrites to files inside the checkpoint directory,
+# and the name each file has under `checkpoints`.
+PRE_TOKENIZER_FILES = {"vocab_file_path": "bpe_vocab", "merges_file_path": "bpe_merges"}
+
+
+@dataclass
+class _Staged:
+    """Files of one export, collected before any of them is written."""
+
+    payloads: dict[str, dict] = field(default_factory=dict)  # file name -> torch payload
+    copies: dict[str, Path] = field(default_factory=dict)    # file name -> file to copy
+    texts: dict[str, str] = field(default_factory=dict)      # file name -> text
+
+    def install(self, out_dir: Path) -> None:
+        """Write everything under temporary names, then rename into place."""
+        out_dir.mkdir(parents=True, exist_ok=True)
+        staged = []
+        try:
+            for name, payload in self.payloads.items():
+                staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
+                atomic_save(payload, staged[-1][0])
+            for name, source in self.copies.items():
+                staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
+                shutil.copyfile(source, staged[-1][0])
+            for name, text in self.texts.items():
+                staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
+                staged[-1][0].write_text(text, encoding="utf-8")
+        except BaseException:
+            for temporary, _ in staged:
+                temporary.unlink(missing_ok=True)
+            raise
+        replaced = []
+        try:
+            for temporary, final in staged:
+                os.replace(temporary, final)
+                replaced.append(final.name)
+        except BaseException as error:
+            for temporary, _ in staged:
+                temporary.unlink(missing_ok=True)
+            pending = [final.name for _, final in staged if final.name not in replaced]
+            raise RuntimeError(
+                f"The export into {out_dir} stopped while renaming files into place ({error}). Already "
+                f"replaced: {', '.join(replaced) or 'none'}. Not replaced: {', '.join(pending)}. The "
+                f"directory may now hold files of two exports; run the export again."
+            ) from error
+
+
+def _activate_upstream(checkpoint: dict, what: str) -> None:
+    """Find upstream the normal way ($NCM_UPSTREAM, then the default locations); when that finds
+    nothing, use the checkout the run recorded. Warn when its commit is not the recorded one."""
+    try:
+        use_upstream()
+    except FileNotFoundError:
+        recorded = (checkpoint.get("upstream") or {}).get("root") or (
+            checkpoint["config"].get("upstream") or {}).get("path")
+        if not recorded:
+            raise
+        use_upstream(recorded)
+    warn_if_other_commit(checkpoint.get("upstream"), what)
+
+
+def _run_checkpoint(run: str | Path, stage: str) -> dict:
+    """Load the newest checkpoint of a run directory (or a checkpoint file given directly)."""
+    run = Path(run)
+    path = run if run.is_file() else latest_checkpoint(run / "checkpoints")
+    if path is None:
+        raise FileNotFoundError(f"No checkpoints under {run / 'checkpoints'}")
+    checkpoint = load_checkpoint(path)
+    if checkpoint.get("stage") != stage:
+        raise ValueError(f"{path} is a {checkpoint.get('stage')} checkpoint, expected {stage}")
+    _activate_upstream(checkpoint, f"the {stage} run {run}")
+    print(f"[export] {stage}: {path} (step {checkpoint['step']})", flush=True)
+    return checkpoint
+
+
+def _float_cpu(state: dict) -> dict:
+    return {name: tensor.detach().cpu() for name, tensor in state.items()}
+
+
+def recorded_fingerprint(generator_path: Path) -> str | None:
+    """The fingerprint of the tokenizer a `generator.pt` was trained on; None when it holds none
+    (the official checkpoint, or an export made before the fingerprint was stored)."""
+    return load_checkpoint(generator_path)["inference"].get(FINGERPRINT_KEY)
+
+
+def _pre_tokenizer_names(pre_tokenizer: dict) -> dict[str, str]:
+    """`checkpoints` name -> file name of every pre-tokenizer file the config refers to."""
+    return {name: Path(pre_tokenizer[key]).name for key, name in PRE_TOKENIZER_FILES.items() if key in pre_tokenizer}
+
+
+def _stage_tokenizer(checkpoint: dict, out_dir: Path, overwrite: bool,
+                     replaces_generator: bool) -> tuple[_Staged, dict]:
+    """Collect the files of a tokenizer export; returns them and the `tokenizer.pt` payload.
+
+    Refuses (unless `overwrite`) to replace a `tokenizer.pt` that holds other weights: a generator
+    run may have been trained on it and names it by its path. Refuses likewise to put a tokenizer
+    next to a `generator.pt` trained on other weights, unless that file is replaced in the same export.
+    """
+    config = checkpoint["config"]
+    state = _float_cpu(checkpoint["model"])
+    fingerprint = state_fingerprint(state)
+    tokenizer_path, generator_path = out_dir / TOKENIZER_FILE, out_dir / GENERATOR_FILE
+    advice = "Export into another directory, or pass --overwrite-tokenizer."
+    if not overwrite and tokenizer_path.is_file():
+        if state_fingerprint(load_checkpoint(tokenizer_path)["model"]) != fingerprint:
+            raise FileExistsError(
+                f"{tokenizer_path} holds other tokenizer weights; a generator run may depend on that file. {advice}"
+            )
+    if not overwrite and not replaces_generator and generator_path.is_file():
+        recorded = recorded_fingerprint(generator_path)
+        if recorded != fingerprint:
+            trained_on = "another tokenizer" if recorded else "a tokenizer whose fingerprint is not recorded"
+            raise FileExistsError(
+                f"{generator_path} was trained on {trained_on}. Writing this tokenizer next to it would leave "
+                f"a pair that does not belong together. {advice}"
+            )
+    vqvae_config = copy.deepcopy(config["vqvae"])
+    vqvae_config["checkpoint_path"] = TOKENIZER_FILE
+    pre_tokenizer = copy.deepcopy(config["pre_tokenizer"])
+    build_vqvae(vqvae_config).load_state_dict(state, strict=True)  # fails here rather than at inference
+    staged = _Staged()
+    for name, source in (config.get("export_files") or {}).items():
+        source = Path(source)
+        if not source.is_file():
+            raise FileNotFoundError(f"export_files.{name}: {source} not found")
+        staged.copies[source.name] = source
+    for key in PRE_TOKENIZER_FILES:
+        if key in pre_tokenizer:
+            pre_tokenizer[key] = Path(pre_tokenizer[key]).name
+            if pre_tokenizer[key] not in staged.copies and not (out_dir / pre_tokenizer[key]).is_file():
+                raise FileNotFoundError(
+                    f"pre_tokenizer.{key} names {pre_tokenizer[key]}, which export_files did not provide"
+                )
+    payload = {"model": state, "inference": {"config": {"pre_tokenizer": pre_tokenizer, "vqvae": vqvae_config}}}
+    staged.payloads[TOKENIZER_FILE] = payload
+    return staged, payload
+
+
+def _given_tokenizer(given: str | Path) -> Path:
+    """The `tokenizer.pt` that `--tokenizer` names: the file itself, or the one in the directory."""
+    path = Path(given)
+    if path.is_dir():
+        path = path / TOKENIZER_FILE
+    if not path.is_file():
+        raise FileNotFoundError(f"--tokenizer {given}: no {TOKENIZER_FILE} there. Nothing was written.")
+    return path
+
+
+def _tokenizer_candidates(generator: dict) -> list[tuple[str, Path]]:
+    """Where the tokenizer a generator was trained on may be, in the order they are tried: the path the
+    run recorded (absolute, often inside a container), the path relative to the training directory it
+    recorded (newer checkpoints), the run config's `tokenizer.path`. Relative paths are taken from the
+    current directory."""
+    extra, config = generator["extra"], generator["config"]
+    candidates = [("the training-time path", Path(extra["tokenizer_path"]))]
+    if extra.get(RELATIVE_PATH_KEY):
+        candidates.append(("the path relative to the training directory", Path(extra[RELATIVE_PATH_KEY])))
+    if (config.get("tokenizer") or {}).get("path"):
+        candidates.append(("the run config's tokenizer.path", Path(config["tokenizer"]["path"])))
+    unique, seen = [], set()
+    for how, path in candidates:
+        key = os.path.abspath(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append((how, path))
+    return unique
+
+
+def _find_training_tokenizer(generator: dict, required: bool) -> tuple[Path, dict, str] | None:
+    """The first candidate (see `_tokenizer_candidates`) that holds the weights the generator was
+    trained on, its checkpoint and which candidate it is. When none does: an error naming --tokenizer
+    if `required`, else None."""
+    fingerprint = generator["extra"]["tokenizer_fingerprint"]
+    notes, other_weights = [], False
+    for how, path in _tokenizer_candidates(generator):
+        if not path.is_file():
+            notes.append(f"{how} {path} is gone")
+            continue
+        checkpoint = load_checkpoint(path)
+        if state_fingerprint(checkpoint["model"]) == fingerprint:
+            return path, checkpoint, how
+        notes.append(f"{how} {path} holds other tokenizer weights")
+        other_weights = True
+    if not required:
+        return None
+    error = ValueError if other_weights else FileNotFoundError
+    raise error(
+        f"The tokenizer this generator was trained on was not found: {'; '.join(notes)}. Pass --tokenizer PATH "
+        f"(that tokenizer.pt, or an export directory holding it and its pre-tokenizer files). Nothing was written."
+    )
+
+
+def _stage_existing_tokenizer(out_dir: Path, generator: dict, staged: _Staged,
+                              given: str | Path | None = None) -> dict:
+    """Find the tokenizer a generator was trained on: `given` (--tokenizer) when there is one, which must
+    hold those weights; else in `out_dir`; else at one of the paths the run names (`_tokenizer_candidates`).
+    A tokenizer not yet in `out_dir` is staged for copying. Every pre-tokenizer file must be in `out_dir`,
+    beside that tokenizer or where the tokenizer's config names it (a path with a directory, taken from the
+    current directory); a missing one is an error before anything is written. Returns the tokenizer
+    checkpoint."""
+    fingerprint = generator["extra"]["tokenizer_fingerprint"]
+    recorded = generator["extra"]["tokenizer_path"]
+    target = out_dir / TOKENIZER_FILE
+    source, checkpoint = None, None
+    if given is not None:
+        source = _given_tokenizer(given)
+        checkpoint = load_checkpoint(source)
+        found = state_fingerprint(checkpoint["model"])
+        if found != fingerprint:
+            raise ValueError(
+                f"--tokenizer {source} is not the tokenizer this generator was trained on: its weights have the "
+                f"fingerprint {found[:12]}..., the generator was trained on {fingerprint[:12]}... (recorded as "
+                f"{recorded}). Nothing was written."
+            )
+        print(f"[export] tokenizer: {source} (--tokenizer)", flush=True)
+    if target.is_file():
+        existing = load_checkpoint(target)
+        if state_fingerprint(existing["model"]) != fingerprint:
+            raise ValueError(f"{target} is not the tokenizer this generator was trained on ({recorded})")
+        checkpoint = existing
+    else:
+        if source is None:
+            source, checkpoint, how = _find_training_tokenizer(generator, required=True)
+            print(f"[export] tokenizer: {source} ({how})", flush=True)
+        staged.copies[TOKENIZER_FILE] = source
+    pre_tokenizer = checkpoint["inference"]["config"]["pre_tokenizer"]
+    missing = [key for key in PRE_TOKENIZER_FILES
+               if key in pre_tokenizer and not (out_dir / Path(pre_tokenizer[key]).name).is_file()]
+    if missing and source is None:  # the tokenizer is in out_dir: look beside the training-time one
+        found = _find_training_tokenizer(generator, required=False)
+        source = found[0] if found else Path(recorded)
+    for key in missing:
+        file_name = Path(pre_tokenizer[key]).name
+        places = [source.parent / file_name]
+        if Path(pre_tokenizer[key]).parent != Path("."):  # the config names a path, not a bare file name
+            places.append(Path(pre_tokenizer[key]))
+        found_file = next((place for place in places if place.is_file()), None)
+        if found_file is None:
+            raise FileNotFoundError(
+                f"The pre-tokenizer file {file_name} is neither in {out_dir} nor at "
+                f"{' or '.join(str(place) for place in places)} (beside the tokenizer {source}"
+                f"{' or as its config names it' if len(places) > 1 else ''}). Nothing was written."
+            )
+        staged.copies[file_name] = found_file
+    return checkpoint
+
+
+def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer: dict | None = None,
+                     given_tokenizer: str | Path | None = None) -> None:
+    """Collect the files of a generator export into `staged`. `tokenizer` is the payload of a
+    tokenizer exported in the same call; without it the tokenizer is looked up (`given_tokenizer`
+    first: the --tokenizer option)."""
+    config, extra = checkpoint["config"], checkpoint["extra"]
+    if tokenizer is None:
+        tokenizer = _stage_existing_tokenizer(out_dir, checkpoint, staged, given=given_tokenizer)
+    tokenizer_config = copy.deepcopy(tokenizer["inference"]["config"])
+    tokenizer_config["vqvae"]["checkpoint_path"] = TOKENIZER_FILE
+
+    files = {"generator": GENERATOR_FILE, "tokenizer": TOKENIZER_FILE,
+             **_pre_tokenizer_names(tokenizer_config["pre_tokenizer"])}
+    generation = {**copy.deepcopy(config["generation"]), "level0_unigram": UNIGRAM_REFERENCE}
+    model_config = copy.deepcopy(config["model"])
+
+    state = _float_cpu(checkpoint["model"])
+    vqvae = build_vqvae(tokenizer_config["vqvae"])
+    vqvae.load_state_dict(tokenizer["model"], strict=True)
+    build_generator(vqvae, model_config).load_state_dict(state, strict=True)
+
+    staged.payloads[GENERATOR_FILE] = {
+        "model": state,
+        "inference": {
+            "level0_unigram": extra["level0_unigram"].detach().cpu().float(),
+            "config": {"model": model_config, "generation": generation, "checkpoints": files},
+            FINGERPRINT_KEY: extra["tokenizer_fingerprint"],
+        },
+    }
+    full_config = {
+        "task": config["task"],
+        "checkpoints": files,
+        "data": {},
+        "model": model_config,
+        "tokenizer": tokenizer_config,
+        "generation": generation,
+    }
+    if config.get("export_eval"):
+        full_config["eval"] = copy.deepcopy(config["export_eval"])
+    staged.texts[CONFIG_FILE] = OmegaConf.to_yaml(OmegaConf.create(full_config))
+    staged.texts[GENERATION_FILE] = OmegaConf.to_yaml(OmegaConf.create({
+        "model_config": CONFIG_FILE,
+        "checkpoint_dir": str(out_dir.resolve()),
+        "samples": 4,
+        "batch_size": 4,
+        "seed": 7,
+        "generation": {"cut_at_eos": True},
+    }))
+
+
+def _report(out_dir: Path, staged: _Staged) -> None:
+    names = [*staged.payloads, *staged.copies, *staged.texts]
+    print(f"[export] wrote {', '.join(names)} into {out_dir}", flush=True)
+    if GENERATION_FILE in staged.texts:
+        print(
+            f"[export] note: {GENERATION_FILE} names this directory by its absolute path. After copying or "
+            f"moving the export, pass --checkpoint-dir <new place> to upstream generate.py.",
+            flush=True,
+        )
+
+
+def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
+           generator_run: str | Path | None = None, overwrite_tokenizer: bool = False,
+           tokenizer: str | Path | None = None) -> None:
+    """Export a tokenizer run, a generator run, or both into `out_dir`.
+
+    With both, the generator run must have been trained on that tokenizer run; this is checked
+    first, and the pair is then renamed into place together. `tokenizer` (a `tokenizer.pt`, or an
+    export directory holding one and its pre-tokenizer files) names the tokenizer a generator run
+    was trained on, for when the path the run recorded is gone (a run trained elsewhere); it must
+    hold the weights the generator was trained on.
+    """
+    if tokenizer_run is None and generator_run is None:
+        raise ValueError("Nothing to export: give a tokenizer run, a generator run, or both")
+    if tokenizer is not None and (tokenizer_run is not None or generator_run is None):
+        raise ValueError("--tokenizer names the tokenizer of a generator run: give it with --generator-run "
+                         "and without --tokenizer-run")
+    given_tokenizer = tokenizer
+    out_dir = Path(out_dir)
+    tokenizer = _run_checkpoint(tokenizer_run, "tokenizer") if tokenizer_run is not None else None
+    generator = _run_checkpoint(generator_run, "generator") if generator_run is not None else None
+    if tokenizer is not None and generator is not None:
+        if generator["extra"]["tokenizer_fingerprint"] != state_fingerprint(_float_cpu(tokenizer["model"])):
+            raise ValueError(
+                f"The generator run {generator_run} was not trained on the tokenizer of {tokenizer_run} "
+                f"(it was {generator['extra']['tokenizer_path']}). Nothing was written."
+            )
+    staged, payload = _Staged(), None
+    if tokenizer is not None:
+        staged, payload = _stage_tokenizer(
+            tokenizer, out_dir, overwrite=overwrite_tokenizer, replaces_generator=generator is not None)
+    if generator is not None:
+        _stage_generator(generator, out_dir, staged, tokenizer=payload, given_tokenizer=given_tokenizer)
+    staged.install(out_dir)
+    generator_path = out_dir / GENERATOR_FILE
+    if tokenizer is not None and generator is None and generator_path.is_file():
+        if recorded_fingerprint(generator_path) != state_fingerprint(payload["model"]):
+            print(f"[export] warning: {generator_path} was not trained on the tokenizer just written", flush=True)
+    _report(out_dir, staged)
+
+
+def export_tokenizer(run: str | Path, out_dir: str | Path, overwrite: bool = False) -> Path:
+    """Write `tokenizer.pt` and the pre-tokenizer files of a tokenizer run into `out_dir`."""
+    export(out_dir, tokenizer_run=run, overwrite_tokenizer=overwrite)
+    return Path(out_dir) / TOKENIZER_FILE
+
+
+def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path | None = None) -> Path:
+    """Write `generator.pt`, `config.yaml` and `generation.yaml` of a generator run into `out_dir`.
+
+    `out_dir` must already hold the tokenizer the generator was trained on, or that tokenizer must be
+    `tokenizer` or at a path the run names (the recorded one, or the run config's `tokenizer.path`
+    from the current directory): it is then copied in, with its pre-tokenizer files.
+    """
+    export(out_dir, generator_run=run, tokenizer=tokenizer)
+    return Path(out_dir) / GENERATOR_FILE

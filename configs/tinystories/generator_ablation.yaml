@@ -1,0 +1,103 @@
+# The paper's short generator recipe (appendix F.3, used for its ablations): 10,000 updates at a
+# global batch of 1,024, everything else as in generator.yaml.
+stage: generator
+task: tinystories
+seed: 42
+device: auto
+run_dir: runs/tinystories/generator_ablation
+tokenizer:
+  path: artifacts/tinystories-ours/tokenizer.pt   # exported tokenizer (ours or the official one), frozen
+data:
+  train_bin: data/tinystories/train_bpe_8192.bin
+  valid_bin: data/tinystories/valid_bpe_8192.bin
+  dtype: uint16                     # the .bin files are flat uint16 token ids
+  train_offsets: data/tinystories/train_bpe_8192_offsets.npy
+  valid_offsets: null               # found from the end-of-story tokens
+  eos_token_id: 0                   # <|endoftext|>, ends every story
+  pad_token_id: 1                   # <|pad|>, never occurs in the stream
+  # GUESS 4 (docs/dev-notes.md, "How windows are cut"): one window per story, starting at the story's first token.
+  # Generator: stories shorter than the window are left out, as samples of the released model show
+  # (no story ends before the last position). The first-level unigram is counted on the same windows.
+  # Other modes: stream_random, stream_chunks; short_stories: pad | continue.
+  window:
+    mode: story_start
+    short_stories: skip
+# Upstream generator block, as in upstream config/eval/tinystories.yaml (paper Table 6).
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+model:
+  n_layer: 12
+  n_head: 12
+  bias: true
+  dropout: 0.1
+  n_embd: 768
+  context_length: 129
+  prefix_len: 1
+  raw_token_prefix: true
+  prefix_pad_token_id: 1
+  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+  predict_level0: false
+  attn_pattern: block_diagonal
+  use_positional_encoding: true
+  use_level_encoding: true
+  use_rope: true
+  rope_base: 100000
+  use_qk_norm: true
+  ctx_encoder:
+    enabled: false
+  use_flex_attention: false
+  query_level0: false
+  tie_heads_to_codebook: true
+  tie_heads_learn_scale: true
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+generation:                         # sampling defaults written into the export
+  temperature: 1.0
+  top_k: 0
+  top_p: 1.0
+  cfg_scale: 0.0
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+export_eval:                        # upstream's `eval` block, for upstream evaluate.py
+  n_samples: 256
+  seeds: [42, 0, 1, 2, 3]
+  batch_size: 128
+  n_shards: 2
+  metric: genppl
+  ref_model: gpt2-large
+train:
+  max_steps: 10000
+  global_batch_size: 1024
+  batch_size: 32
+  grad_clip: 1.0
+  precision: auto                   # BF16 autocast on CUDA (FP16 on GPUs without BF16), FP32 on MPS/CPU
+  compile: false                    # the paper used torch.compile; CUDA only, untested here
+  # GUESS 5: weight initialisation. upstream = as upstream's constructors leave the model (torch defaults
+  # plus what they set themselves); normal = N(0, 0.02) weights and zero biases, the scheme upstream
+  # defines as `_init_weights` but never calls. The evidence in the released generator is weak;
+  # `upstream` is what the released code builds (docs/dev-notes.md, "What was guessed").
+  init: upstream
+  # GUESS 1: share of conditioning codes replaced by random codes of the same codebook, per level:
+  # a straight line from the coarsest conditioning level (start) to the finest (end). The paper only
+  # says "mean rate 0.50, linearly decreasing from coarse to fine"; 0.8 -> 0.2 has mean 0.5.
+  corruption:
+    start: 0.8
+    end: 0.2
+  loss_alpha: 0.0                   # GUESS 2: level weights w_k ~ l_k^(-alpha); the paper finds 0..1 equal
+  level0_unigram_windows: 65536     # training windows behind the first-level unigram (official: 65,536)
+  lr:
+    peak: 3.0e-4
+    floor: 3.0e-5
+    warmup_steps: 500
+    shape: cosine                   # GUESS 3: shape after warmup (cosine | linear | constant); no evidence either way
+  optimizer:
+    betas: [0.9, 0.95]
+    weight_decay: 0.1
+    decay_1d: false                 # no decay on biases and norm gains; matrices and embeddings are decayed
+log:
+  every_steps: 50
+checkpoint:
+  every_steps: 1000
+  every_minutes: 30                 # also save when this much time has passed since the last save
+  keep: 2
+eval:
+  every_steps: 1000
+  max_windows: 2048
+  batch_size: 16

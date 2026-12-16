@@ -1,0 +1,35 @@
+ncm-trainer
+Copyright 2026 Quimera996 (Mihai Bogdan Racovita)
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is an independent re-implementation of the training procedure described in
+the paper below. It is not affiliated with, or endorsed by, the paper's authors.
+
+-------------------------------------------------------------------------------
+Next-Concept Modeling (paper)
+-------------------------------------------------------------------------------
+Hermann Kumbong, Ishan S. Khare, Iddah Mlauzi, Andrew Woen, Charles Ding,
+E. Kelly Buchanan, Simran Arora, Azalia Mirhoseini and Christopher Re.
+"Next-Concept Modeling: Fast, Parallel Coarse-to-Fine Text Generation", 2026.
+arXiv:2610.14162, https://arxiv.org/abs/2610.14162
+
+-------------------------------------------------------------------------------
+HazyResearch/ncm (upstream model code), MIT License
+-------------------------------------------------------------------------------
+https://github.com/HazyResearch/ncm
+Copyright (c) 2025 hermann kumbong
+
+The upstream code is not redistributed in this repository. scripts/setup.sh
+clones it at a pinned commit into vendor/ncm (git-ignored), and this code
+imports it from there.
+
+Parts of this repository are derived from the upstream code and are used under
+its MIT License. A copy of that license is in licenses/ncm-MIT.txt.
+  - configs/: the pre_tokenizer, vqvae, model, generation and export_eval
+    blocks are taken from upstream config/eval/tinystories.yaml (each block is
+    marked with a comment).
+  - src/ncm_train/lean_quant.py: re-implements upstream
+    MultiscaleResidualVectorQuantizer.forward (models/quant.py).
+  - src/ncm_train/generator_forward.py: follows upstream Block.forward and
+    SelfAttention.forward (models/common.py).

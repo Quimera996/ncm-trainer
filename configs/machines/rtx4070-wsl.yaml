@@ -1,0 +1,38 @@
+# RTX 4070 12 GB desktop under WSL2: Linux (Ubuntu in WSL2), BF16, torch 2.15.0+cu132. Measured 2026-12-13
+# with `ncm-train benchmark --check-grads` (every variant below: grads ok). Triton needs the Python headers
+# (`sudo apt install python3.12-dev`); cap WSL's memory in %UserProfile%\.wslconfig (docs/dev-notes.md).
+# The tokenizer numbers need train.lean_quantizer=true on the command line (or in the config): a machine
+# file may not set it, because it changes the codebook EMA's arithmetic and, on CUDA, its reproducibility.
+# Without it the tokenizer runs upstream's quantizer, measured at 1,108 windows/s (batch 64, compile).
+# compile_mode stays default: reduce-overhead and max-autotune (CUDA graphs) fail the gradient check with
+# gradient accumulation ("accessing tensor output of CUDAGraphs that has been overwritten by a subsequent
+# run") and stay refused; max-autotune-no-cudagraphs gave no gain.
+# Measured later (2026-12-13, commit b93bd9b; batch 256, compile, lean): the lean quantizer's compiled level loop,
+# fewer host syncs and batch prefetch (train.prefetch_batches, on by default, bit-identical) took the tokenizer from
+# 1,416 to 1,845 windows/s (+30 %, peak 5.6 GB, grads ok). On the command line: train.fast_code_search=true (FP16
+# shortlist, certified; 0 of 2,625,536 codes differed) and train.cudnn_benchmark=true (cuDNN autotuning; CUDA runs
+# then not bitwise repeatable); both left off. A machine file may not set those two, nor train.lean_quantizer.
+# Generator (2026-12-14, commit 8d62e0c; batch 32, compile): train.level_attention=true (attention one level at a
+# time: the same math and dropout) measured +28 %, 83.3 -> 106.6 windows/s, grads ok. Not measured: batch prefetch
+# with the corruption drawn ahead (on by default, bit-identical), train.loss_chunk_windows=N (heads and
+# cross-entropy N windows at a time: less memory, FP32 rounding only) and train.flex_attention=true (needs
+# model.dropout=0: upstream's FlexAttention path has no attention dropout, so not for the paper recipe).
+# The batch-size numbers below predate these changes.
+# Only speed and memory settings. The global batch and the schedule stay the config's, but a different
+# physical batch draws other windows per micro-batch (and the tokenizer's codebook EMA runs once per
+# forward), so runs at different batch sizes are not bit-identical. Keep one machine for a run.
+description: RTX 4070 12 GB, WSL2 (Linux), torch.compile (measured 2026-12-13)
+tokenizer:
+  train:
+    batch_size: 256     # 1,469 windows/s at 5.6 GB with train.lean_quantizer=true (128: 1,435; 64: 1,414;
+                        # 64 with upstream's quantizer: 1,108; 64 eager: 925); divides the global 4,096
+    compile: true
+    compile_mode: default
+    compile_cache_limit: 64
+generator:
+  train:
+    batch_size: 32      # 83.8 windows/s at 10.1 GB peak (16: 75.0 at 5.9 GB; 16 eager: 52.5); divides the
+                        # global 2,048 (generator.yaml) and 1,024 (generator_ablation.yaml)
+    compile: true       # Triton works under WSL2 (not on native Windows: see rtx4070-12gb)
+    compile_mode: default
+    compile_cache_limit: 64

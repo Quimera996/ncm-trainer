@@ -1,0 +1,60 @@
+[project]
+name = "ncm-trainer"
+version = "0.1.0"
+description = "Training loops for Next-Concept Modeling (arXiv 2610.14162) around the unmodified HazyResearch/ncm model code"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "licenses/*"]
+authors = [{ name = "Quimera996 (Mihai Bogdan Racovita)" }]
+requires-python = ">=3.12"
+dependencies = [
+    # torch / numpy / omegaconf / hydra-core / regex are what the upstream model code imports.
+    "torch>=2.5",
+    "numpy>=1.26",
+    "omegaconf>=2.3",
+    "hydra-core>=1.3",
+    "regex",
+]
+
+[project.urls]
+Repository = "https://github.com/Quimera996/ncm-trainer"
+Issues = "https://github.com/Quimera996/ncm-trainer/issues"
+
+[project.scripts]
+ncm-train = "ncm_train.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+# Only for cloud/modal_app.py (training on modal.com): `uv run --group cloud python cloud/modal_app.py ...`
+cloud = [
+    "modal>=1.7",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ncm_train"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["cloud"]   # tests import cloud/modal_plan.py
+addopts = "-ra"
+markers = [
+    "official: needs the official TinyStories checkpoint (and, for some tests, the tokenized validation data); skipped when absent",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["vendor", "data", "runs", "artifacts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["ncm_train", "conftest", "modal_plan", "modal_app"]

@@ -1,0 +1,217 @@
+"""Command line: `ncm-train tokenizer | generator | evaluate | export | check | encode-codes | benchmark`.
+
+Training also runs as several processes on the GPUs of one machine:
+`torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`
+(docs/dev-notes.md, "Several GPUs")."""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+
+def _add_train_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", required=True, help="training config (YAML)")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue from the newest checkpoint in run_dir (starts fresh when there is none)")
+    parser.add_argument("--machine",
+                        help="known-good settings for a machine: a name from configs/machines (h100, t4, "
+                             "rtx4070-12gb, ...) or a YAML path; applied before the overrides")
+    parser.add_argument("overrides", nargs="*", help="config overrides, e.g. train.batch_size=64 run_dir=runs/x")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ncm-train", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    _add_train_args(commands.add_parser("tokenizer", help="train the multiscale VQ-VAE tokenizer (stage 1)"))
+    _add_train_args(commands.add_parser("generator", help="train the next-concept transformer (stage 2)"))
+
+    evaluate = commands.add_parser(
+        "evaluate", help="evaluate one saved checkpoint of a run with its config's eval settings; the eval "
+                         "record is appended to the run's metrics.jsonl (refused when that step already has one)")
+    evaluate.add_argument("--config", required=True, help="the run's training config (YAML)")
+    evaluate.add_argument("--machine", help="machine settings, as for training")
+    evaluate.add_argument("--step", type=int, help="the checkpoint's update (default: the newest)")
+    evaluate.add_argument("--eval-log", help="append the eval record to this .jsonl file in the run directory "
+                                             "instead of metrics.jsonl (both are checked for the step)")
+    evaluate.add_argument("overrides", nargs="*", help="config overrides, as for training")
+
+    export = commands.add_parser("export", help="write a run in the layout of the official checkpoints")
+    export.add_argument("--out", required=True, help="checkpoint directory to write")
+    export.add_argument("--tokenizer-run", help="run_dir of a tokenizer run (or one of its checkpoint files)")
+    export.add_argument("--generator-run", help="run_dir of a generator run (or one of its checkpoint files)")
+    export.add_argument("--tokenizer",
+                        help="with --generator-run: the tokenizer it was trained on, a tokenizer.pt or an export "
+                             "directory holding one (pre-tokenizer files are taken from beside it); for a run "
+                             "trained elsewhere, whose recorded path is gone. Refused unless it holds the "
+                             "weights the generator was trained on")
+    export.add_argument("--overwrite-tokenizer", action="store_true",
+                        help="write tokenizer.pt even when the directory holds a generator.pt trained on other "
+                             "tokenizer weights (that generator.pt then no longer matches)")
+
+    check = commands.add_parser("check", help="tokenizer and generator metrics of a checkpoint directory")
+    check.add_argument("--checkpoint-dir", required=True, help="official checkpoint directory, or one we exported")
+    check.add_argument("--config", required=True,
+                       help="a training config (tokenizer or generator stage): its validation data, window "
+                            "set and treatment of pad positions are used")
+    check.add_argument("--max-windows", type=int, default=0,
+                       help="validation windows for the tokenizer metrics (default: all)")
+    check.add_argument("--generator-windows", type=int, default=2048,
+                       help="validation windows for the generator metrics (default: 2048; 0 = all)")
+    check.add_argument("--batch-size", type=int, default=16,
+                       help="windows per batch (default 16: about 3 GB with the TinyStories generator)")
+    check.add_argument("--device", default="auto")
+    check.add_argument("--precision", default="fp32", choices=["auto", "bf16", "fp16", "fp32"])
+    check.add_argument("--out", help="also write the numbers as JSON")
+
+    encode = commands.add_parser(
+        "encode-codes", help="encode the windows of a generator config once with its frozen tokenizer, for "
+                             "data.codes_dir; resumable (run again to continue an interrupted encode)")
+    encode.add_argument("--config", required=True, help="a generator config: its data, windows and tokenizer.path")
+    encode.add_argument("--split", choices=["train", "valid", "both"], default="both")
+    encode.add_argument("--out", help="directory for the codes (default: data.codes_dir of the config)")
+    encode.add_argument("--device", default="auto")
+    encode.add_argument("--overwrite", action="store_true",
+                        help="replace codes in --out (finished or not) that were made for another tokenizer, "
+                             "upstream commit, window set or data; codes that fit this run are kept")
+    encode.add_argument("--limit", type=int,
+                        help="stop after this many windows (an unfinished encode that a later run continues; "
+                             "for timing)")
+    encode.add_argument("overrides", nargs="*", help="config overrides, e.g. tokenizer.path=...")
+
+    bench = commands.add_parser(
+        "benchmark", help="short training sessions comparing speed options: windows/s, peak memory and the "
+                          "time per part of an update, one row per variant (no checkpoints, no evaluation)")
+    bench.add_argument("--config", required=True, help="a tokenizer or generator config")
+    bench.add_argument("--machine", help="machine settings, applied before the overrides")
+    bench.add_argument("--variant", action="append", dest="variants", default=[], metavar="'NAME: KEY=VALUE ...'",
+                       help="one variant: a name, a colon, then its overrides (repeat for more variants); "
+                            "default: one variant with no overrides")
+    bench.add_argument("--warmup", type=int, default=5, help="updates before timing starts (compile happens here)")
+    bench.add_argument("--steps", type=int, default=20, help="timed updates (windows/s is their median)")
+    bench.add_argument("--profile-steps", type=int, default=10,
+                       help="updates after the timed ones with a synchronised timer around each part (0 = none)")
+    bench.add_argument("--run-dir", help="where the scratch run directories go (default: the system's temp dir)")
+    bench.add_argument("--out", help="also write the results as JSON")
+    bench.add_argument("--check-grads", action="store_true",
+                       help="after each compiled variant, compare one accumulated update's gradients and loss "
+                            "with eager's (dropout off); the row says grads ok or grads MISMATCH")
+    bench.add_argument("overrides", nargs="*", help="config overrides for every variant")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    from ncm_train.distributed import launch_environment, launched_world_size, quiet_other_processes, shutdown
+
+    try:
+        if args.command in ("tokenizer", "generator"):
+            quiet_other_processes(launch_environment())
+        elif launched_world_size() > 1:  # other commands look at WORLD_SIZE only; a stray RANK is ignored
+            raise SystemExit(f"ncm-train {args.command} runs in one process; only training (tokenizer, generator) "
+                             f"runs as several (WORLD_SIZE={launched_world_size()})")
+    except ValueError as error:
+        raise SystemExit(f"ncm-train {args.command}: {error}") from error
+    try:
+        _run(args)
+    finally:
+        shutdown()
+
+
+def _run(args: argparse.Namespace) -> None:
+    if args.command in ("tokenizer", "generator"):
+        from ncm_train.config import load_config, machine_path, machine_settings
+
+        try:
+            config = load_config(args.config, args.overrides, machine=args.machine)
+        except ValueError as error:
+            raise SystemExit(f"ncm-train {args.command}: {error}") from error
+        if args.machine:
+            settings = machine_settings(args.machine, config.stage)
+            given = ", ".join(f"{key}={value}" for key, value in settings.items()) or "none for this stage"
+            print(f"[config] machine settings {machine_path(args.machine).stem}: {given}", flush=True)
+        if config.stage != args.command:
+            raise SystemExit(f"{args.config} is a {config.stage} config, not a {args.command} config")
+        if args.command == "tokenizer":
+            from ncm_train.tokenizer_trainer import TokenizerTrainer as TrainerClass
+        else:
+            from ncm_train.generator_trainer import GeneratorTrainer as TrainerClass
+        try:
+            trainer = TrainerClass(config, resume=args.resume)
+        except (FileExistsError, FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train {args.command}: {error}") from error
+        summary = trainer.fit()
+        print(json.dumps(summary), flush=True)
+    elif args.command == "evaluate":
+        from ncm_train.config import load_config
+
+        try:
+            config = load_config(args.config, args.overrides, machine=args.machine)
+        except ValueError as error:
+            raise SystemExit(f"ncm-train evaluate: {error}") from error
+        if config.stage == "tokenizer":
+            from ncm_train.tokenizer_trainer import TokenizerTrainer as TrainerClass
+        else:
+            from ncm_train.generator_trainer import GeneratorTrainer as TrainerClass
+        try:
+            result = TrainerClass(config, evaluate_only=True).evaluate_checkpoint(args.step, args.eval_log)
+        except (FileExistsError, FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train evaluate: {error}") from error
+        print(json.dumps({"event": "evaluated", **result}), flush=True)
+    elif args.command == "encode-codes":
+        from ncm_train.codes_cache import encode_for_config
+        from ncm_train.config import load_config
+
+        try:
+            config = load_config(args.config, args.overrides)
+            splits = ("train", "valid") if args.split == "both" else (args.split,)
+            results = encode_for_config(config, splits, out=args.out, device=args.device, limit=args.limit,
+                                        overwrite=args.overwrite)
+        except (FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train encode-codes: {error}") from error
+        print(json.dumps({"event": "encoded", "splits": results}), flush=True)
+    elif args.command == "benchmark":
+        from ncm_train.benchmark import format_table, parse_variant, run_benchmark, write_results
+
+        try:
+            results = run_benchmark(args.config, [parse_variant(text) for text in args.variants], args.overrides,
+                                    machine=args.machine, warmup=args.warmup, steps=args.steps,
+                                    profile_steps=args.profile_steps, run_dir=args.run_dir,
+                                    check_grads=args.check_grads)
+        except (FileExistsError, FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train benchmark: {error}") from error
+        print(format_table(results), flush=True)
+        if args.out:
+            write_results(results, args.out)
+    elif args.command == "export":
+        from ncm_train.export import export
+
+        try:
+            export(args.out, tokenizer_run=args.tokenizer_run, generator_run=args.generator_run,
+                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer)
+        except (FileExistsError, FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train export: {error}") from error
+    else:
+        from ncm_train.check import format_report, run_check, write_report
+        from ncm_train.config import load_config
+
+        try:
+            # the finalized config: stage defaults and validation apply, so the validation windows
+            # and the treatment of pad positions are the ones a run with this config trains with
+            config = load_config(args.config)
+            result = run_check(
+                args.checkpoint_dir, config.data, device=args.device, precision=args.precision,
+                max_windows=args.max_windows, generator_windows=args.generator_windows,
+                batch_size=args.batch_size, upstream_path=config.upstream.path,
+                ignore_pad=bool(config.train.get("ignore_pad_in_loss", True)),
+            )
+        except (ValueError, NotImplementedError) as error:
+            raise SystemExit(f"ncm-train check: {error}") from error
+        print(format_report(result))
+        if args.out:
+            write_report(result, args.out)
+
+
+if __name__ == "__main__":
+    main()

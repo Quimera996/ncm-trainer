@@ -1,0 +1,16 @@
+{
+  "id": "<your-kaggle-user>/ncm-benchmark",
+  "title": "ncm benchmark",
+  "code_file": "benchmark_kernel.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": ["<your-kaggle-user>/ncm-tinystories", "<your-kaggle-user>/ncm-trainer-code"],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

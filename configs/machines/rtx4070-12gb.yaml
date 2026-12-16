@@ -1,0 +1,13 @@
+# RTX 4070 12 GB desktop on native Windows. Measured 2026-12-13 with 40-update runs (BF16, torch 2.15.0).
+# Windows needs PYTHONUTF8=1 for upstream generate.py, and NCM_UPSTREAM pointing at the upstream checkout.
+# Only speed and memory settings. The global batch and the schedule stay the config's, but a different
+# physical batch draws other windows per micro-batch (and the tokenizer's codebook EMA runs once per
+# forward), so runs at different batch sizes are not bit-identical. Keep one machine for a run.
+description: RTX 4070 12 GB, native Windows (measured 2026-12-13)
+tokenizer:
+  train:
+    batch_size: 128     # ~930 windows/s at 64, 128 and 256 alike; 6.2 GB at 128 (256 needs 11.9 GB)
+generator:
+  train:
+    batch_size: 16      # 52 windows/s at 8 or 16 (8.1 GB); 32 spills into shared memory (5/s), 64 out of memory
+    compile: false      # torch.compile needs Triton, which native Windows does not have

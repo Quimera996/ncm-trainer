@@ -1,0 +1,13 @@
+# Modal L40S 48 GB. NOT MEASURED: conservative guesses (half the H100's batch, no torch.compile).
+# Measure with a short run before a long one and update this file.
+# Only speed and memory settings. The global batch and the schedule stay the config's, but a different
+# physical batch draws other windows per micro-batch (and the tokenizer's codebook EMA runs once per
+# forward), so runs at different batch sizes are not bit-identical. Keep one machine for a run.
+description: Modal L40S 48 GB (unmeasured, conservative guesses)
+tokenizer:
+  train:
+    batch_size: 256     # unmeasured; the H100 needed 23.7 GB at 512
+generator:
+  train:
+    batch_size: 32      # unmeasured; the H100 needed 26 GB at 64 without compile
+    compile: false      # unmeasured on this GPU

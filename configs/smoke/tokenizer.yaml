@@ -1,0 +1,124 @@
+# Smoke run of the tokenizer trainer: the real TinyStories architecture and data, a few hundred
+# updates at a small batch (2 accumulated micro-batches of 32). It only shows that the loop runs and
+# the loss falls. Sized for a Mac (MPS): about 3 GB of memory, about 3 minutes.
+stage: tokenizer
+task: tinystories
+seed: 42
+device: auto
+run_dir: runs/smoke/tokenizer
+data:
+  train_bin: data/tinystories/train_bpe_8192.bin
+  valid_bin: data/tinystories/valid_bpe_8192.bin
+  dtype: uint16                     # the .bin files are flat uint16 token ids
+  train_offsets: data/tinystories/train_bpe_8192_offsets.npy
+  valid_offsets: null               # found from the end-of-story tokens
+  eos_token_id: 0                   # <|endoftext|>, ends every story
+  pad_token_id: 1                   # <|pad|>, never occurs in the stream
+  # GUESS 4 (docs/dev-notes.md, "How windows are cut"): one window per story, starting at the story's first token.
+  # Tokenizer: stories shorter than the window are padded, as the released tokenizer shows (its pad
+  # embedding is trained, and it never predicts pad); see train.ignore_pad_in_loss.
+  # Other modes: stream_random, stream_chunks; short_stories: skip | continue.
+  window:
+    mode: story_start
+    short_stories: pad
+# Upstream pre-tokenizer and VQ-VAE blocks, as in upstream config/eval/tinystories.yaml (paper Table 5).
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+pre_tokenizer:
+  name: bpe
+  tokenizer: bpe
+  vocab_file_path: bpe_vocab_8192.pickle
+  merges_file_path: bpe_merges_8192.pickle
+  special_tokens:
+    eos_token: <|endoftext|>
+    pad_token: <|pad|>
+export_files:                       # copied into the export next to tokenizer.pt
+  bpe_vocab: data/tinystories/bpe_vocab_8192.pickle
+  bpe_merges: data/tinystories/bpe_merges_8192.pickle
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+vqvae:
+  n_layers: 6                       # decoder attention heads (upstream's name)
+  embed_dim: 384
+  in_vocab_size: 8192
+  context_length: 128
+  compression_factor: 1
+  dropout: 0.3
+  pre_quant_groupnorm: 8
+  use_qk_norm: true
+  pre_quant_dropout: 0.0
+  vqvae_vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+  checkpoint_path: tokenizer.pt
+  vector_quantizer_config:
+    clss: multiscale_residual_vector_quantizer
+    decay: 0.95                     # codebook EMA decay per optimizer update (see train.ema_accumulation)
+    epsilon: 1.0e-05
+    commitment_cost: 0.25           # GUESS 3: commitment weight, upstream default
+    restart_threshold: 0.0          # GUESS 3: dead-code restart, upstream option, off
+    learned_l1_sampling: true
+    learned_l1_cascade: true
+    learned_l1_cascade_base: 4
+    learned_all_sampling: false
+    quant_resi:
+      enabled: true
+      ratio: 0.5
+      share_mode: 0
+      learnable_ratio: false
+    aux:
+      fine_drop:                    # nested dropout: with this probability decode a random coarse prefix
+        prob: 0.5
+        min_keep: 1
+    levels:
+      use_manual_levels: true
+      manual_levels: [1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128]
+    learned_l1_cascade_norm: false
+    learned_l1_cascade_norm_final: false
+    ema_scale_by_world_size: false
+train:
+  max_steps: 300
+  global_batch_size: 64
+  batch_size: 32
+  grad_clip: 1.0
+  precision: auto                   # BF16 autocast on CUDA (FP16 on GPUs without BF16), FP32 on MPS/CPU
+  compile: false                    # the paper used torch.compile; CUDA only, untested here
+  # GUESS 5: weight initialisation. upstream = as upstream's constructors leave the model (torch defaults
+  # plus what they set themselves); normal = N(0, 0.02) weights and zero biases, the scheme upstream
+  # defines as `_init_weights` but never calls. The released tokenizer shows `upstream`: embedding rows
+  # of never-used tokens are N(0, 1) shrunk by weight decay (docs/dev-notes.md, "What was guessed").
+  init: upstream
+  # Pad positions are no reconstruction targets: they are left out of the cross-entropy and of the
+  # accuracy in evaluation. The released tokenizer was trained this way (it gets 0 % of pad positions).
+  # The VQ loss and the codebook statistics are upstream's and still cover every position.
+  ignore_pad_in_loss: true
+  # The quantizer's distance and EMA math stays in FP32 inside autocast (our choice; false = plain autocast).
+  quantizer_fp32: true
+  # The codebook EMA runs on every forward, so with accumulation it runs global/physical times per
+  # update. power: per-forward decay = decay^(physical/global), so old statistics still fade by `decay`
+  # per update. linear: 1 - (1 - decay) * physical/global (upstream's multi-GPU form). none: unchanged.
+  ema_accumulation: power
+  kmeans_init:                      # GUESS 3: k-means codebook init, off
+    enabled: false
+    num_windows: 1024
+    iters: 10
+  lr:
+    peak: 5.0e-4
+    floor: 5.0e-5                   # used by cosine and linear only
+    warmup_steps: 30
+    # GUESS 3: shape after warmup (constant | cosine | linear). Tokenizer default: constant. Evidence:
+    # embedding rows of never-used tokens in the released tokenizer shrank by exp(-0.152), which is
+    # weight decay 0.01 x a learning-rate sum of 15.2 +- 0.3; the peak held for 30,000 updates gives
+    # 14.75, cosine or linear to the floor 8.2. Caveat: this rests on the paper's weight decay and
+    # update count, and the paper lists a floor of 5e-5, which a constant schedule does not use.
+    shape: constant
+  optimizer:
+    betas: [0.9, 0.95]
+    weight_decay: 0.01
+    decay_1d: false                 # no decay on biases and norm gains; matrices and embeddings are decayed
+log:
+  every_steps: 25
+checkpoint:
+  every_steps: 100
+  every_minutes: 10                 # also save when this much time has passed since the last save
+  keep: 2
+eval:
+  every_steps: 150
+  max_windows: 512
+  batch_size: 16

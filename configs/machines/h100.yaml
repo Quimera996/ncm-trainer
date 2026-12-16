@@ -1,0 +1,13 @@
+# Modal H100 80 GB. Measured 2026-12-13 with 40-update runs (BF16, torch 2.15.0).
+# Applied with `ncm-train <stage> --machine h100` (cloud/modal_app.py does it for --gpu H100).
+# Only speed and memory settings. The global batch and the schedule stay the config's, but a different
+# physical batch draws other windows per micro-batch (and the tokenizer's codebook EMA runs once per
+# forward), so runs at different batch sizes are not bit-identical. Keep one machine for a run.
+description: Modal H100 80 GB (measured 2026-12-13)
+tokenizer:
+  train:
+    batch_size: 512     # 3,677 windows/s, 23.7 GB (batch 128: 3,073 windows/s)
+generator:
+  train:
+    batch_size: 64      # with compile 433 windows/s, 18.8 GB (without: 255 windows/s, 26 GB)
+    compile: true       # torch.compile works on Linux; +70 % at batch 64

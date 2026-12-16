@@ -1,0 +1,27 @@
+# Data, upstream checkout, exported models and training runs are never committed.
+data/
+vendor/
+artifacts/
+runs/
+
+# Virtualenvs
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+
+# Release working files (scan report, drafts); not part of the public repo.
+release/

@@ -1,0 +1,15 @@
+# T4 16 GB (Kaggle, Modal). Measured 2026-12-13 on Kaggle with 40-update runs (torch 2.15.0).
+# The T4 has no native BF16: FP16 autocast with the gradient scaler (what precision: auto picks there).
+# Only speed and memory settings. The global batch and the schedule stay the config's, but a different
+# physical batch draws other windows per micro-batch (and the tokenizer's codebook EMA runs once per
+# forward), so runs at different batch sizes are not bit-identical. Keep one machine for a run.
+description: T4 16 GB (measured on Kaggle 2026-12-13)
+tokenizer:
+  train:
+    batch_size: 64      # 243 windows/s
+    precision: fp16
+generator:
+  train:
+    batch_size: 16      # 19 windows/s
+    precision: fp16
+    compile: false

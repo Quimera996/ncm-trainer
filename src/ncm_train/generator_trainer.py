@@ -1,0 +1,237 @@
+"""Stage 2: train the next-concept transformer on the codes of a frozen tokenizer."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import torch
+
+from ncm_train.checkpoint import load_checkpoint, state_fingerprint
+from ncm_train.codes_cache import CodesCache, open_codes
+from ncm_train.conditioning import generator_inputs, generator_inputs_from_codes, require_supported
+from ncm_train.corruption import corruption_rates, corruption_replacements
+from ncm_train.data import STREAM_CORRUPTION, STREAM_UNIGRAM, TokenWindows, open_windows
+from ncm_train.evaluation import generator_metrics
+from ncm_train.generator_forward import GeneratorForward, chunked_generator_loss, level_layout
+from ncm_train.initialization import init_generator
+from ncm_train.losses import generator_loss, position_weights
+from ncm_train.runtime import cpu_generator, no_autocast, release_cached_memory
+from ncm_train.trainer import Trainer
+from ncm_train.upstream import build_generator, build_vqvae, codebook_sizes, encode_codes, level_lengths
+
+
+def load_frozen_tokenizer(path: str | Path, device: torch.device) -> tuple[torch.nn.Module, dict, str]:
+    """Load an exported `tokenizer.pt` (ours or the official one) as a frozen, eval-mode VQ-VAE.
+
+    The file describes itself: its `inference.config` holds the architecture. Returns the model,
+    that config and a fingerprint of the weights.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Tokenizer checkpoint not found: {path}")
+    checkpoint = load_checkpoint(path)
+    tokenizer_config = checkpoint["inference"]["config"]
+    vqvae = build_vqvae(tokenizer_config["vqvae"])
+    vqvae.load_state_dict(checkpoint["model"], strict=True)
+    vqvae.requires_grad_(False)
+    vqvae.to(device).eval()
+    return vqvae, tokenizer_config, state_fingerprint(checkpoint["model"])
+
+
+def relative_to_working_directory(path: str | Path) -> str | None:
+    """`path` relative to the current directory, without following symbolic links; None when there
+    is no such path (another drive on Windows)."""
+    try:
+        return os.path.relpath(os.path.abspath(path))
+    except ValueError:
+        return None
+
+
+@torch.no_grad()
+def level0_unigram(vqvae: torch.nn.Module, windows: TokenWindows, num_windows: int, seed: int,
+                   batch_size: int = 256, codes: CodesCache | None = None) -> torch.Tensor:
+    """Frequency of the first level's codes over `num_windows` random training windows.
+
+    The generator does not predict the first level: sampling draws it from this distribution
+    (stored in the export as `inference.level0_unigram`). With `codes` (the cached codes of
+    `windows`) the same windows' codes are read instead of encoded.
+    """
+    device = next(vqvae.parameters()).device
+    first_length, first_size = level_lengths(vqvae)[0], codebook_sizes(vqvae)[0]
+    counts = torch.zeros(first_size, dtype=torch.float64)
+    done, batch_index = 0, 0
+    while done < num_windows:
+        size = min(batch_size, num_windows - done)
+        if codes is None:
+            batch = windows.sample(seed, 0, batch_index, size, stream=STREAM_UNIGRAM)
+            with no_autocast(device.type):
+                first = encode_codes(vqvae, torch.from_numpy(batch).to(device))[:, :first_length]
+        else:
+            indices = windows.sample_indices(seed, 0, batch_index, size, stream=STREAM_UNIGRAM)
+            first = torch.from_numpy(codes.get(indices)[:, :first_length])
+        counts += torch.bincount(first.reshape(-1).cpu(), minlength=first_size).double()
+        done, batch_index = done + size, batch_index + 1
+    if counts.sum() <= 0:
+        raise ValueError(f"No window was counted for the first-level unigram (num_windows={num_windows})")
+    return (counts / counts.sum()).float()
+
+
+class GeneratorTrainer(Trainer):
+    stage = "generator"
+    positions_name = "codes"
+    prefetches_windows = True  # train.prefetch_batches: windows or cached codes, and the corruption draws
+
+    def build(self) -> None:
+        config = self.config
+        # here, where the training device is known (a config with it may be loaded anywhere: a launch, an evaluation)
+        if config.train.flex_attention and self.device.type != "cuda" and not self.evaluate_only:
+            raise ValueError(
+                f"train.flex_attention needs CUDA (training on {self.device.type}): FlexAttention has no backward on "
+                f"CPU or MPS. Use train.level_attention there, or leave both off")
+        self.vqvae, self.tokenizer_config, self.tokenizer_fingerprint = load_frozen_tokenizer(
+            config.tokenizer.path, self.device
+        )
+        self.model = build_generator(self.vqvae, config.model)
+        require_supported(self.model)
+        init_generator(self.model, str(config.train.init))
+        self.model.to(self.device)
+        lengths = level_lengths(self.vqvae)
+        self.predicted_lengths = lengths[1:]
+        self.positions_per_window = sum(self.predicted_lengths)
+        window_length = int(self.vqvae.context_length)
+        self.train_windows = open_windows(config.data, "train", window_length)
+        self.valid_windows = open_windows(config.data, "valid", window_length)
+        self.eos_token_id = int(config.data.eos_token_id)
+        corruption = config.train.corruption
+        self.rates = corruption_rates(len(lengths) - 1, float(corruption.start), float(corruption.end))
+        self.weights = position_weights(self.predicted_lengths, float(config.train.loss_alpha)).to(self.device)
+        self.lengths, self.sizes = lengths, codebook_sizes(self.vqvae)
+        self.attention = "flex" if config.train.flex_attention else "level" if config.train.level_attention \
+            else "default"
+        self.loss_chunk_windows = int(config.train.loss_chunk_windows)
+        if self.attention == "flex" and not config.train.compile and not self.evaluate_only and self.processes.is_main:
+            print("[generator] warning: train.flex_attention without train.compile runs FlexAttention unfused: it "
+                  "builds the whole score matrix of every layer, slower and larger than the default attention",
+                  flush=True)
+        self.unigram: torch.Tensor | None = None
+        self.train_codes: CodesCache | None = None
+        self.valid_codes: CodesCache | None = None
+        if config.data.codes_dir:
+            self.train_codes, self.valid_codes = self._open_codes(str(config.data.codes_dir))
+
+    def _open_codes(self, codes_dir: str) -> tuple[CodesCache | None, CodesCache | None]:
+        """The cached codes of the training windows (required for training; not opened by
+        `ncm-train evaluate`) and of the validation windows (used when there; otherwise evaluation
+        encodes as without a cache)."""
+        found = {"train": None}
+        splits = [("valid", self.valid_windows, False)]
+        if not self.evaluate_only:
+            splits.insert(0, ("train", self.train_windows, True))
+        for split, windows, required in splits:
+            found[split] = open_codes(codes_dir, split, self.vqvae, self.tokenizer_fingerprint, windows,
+                                      self.config.data[f"{split}_bin"], required=required)
+        parts = [] if found["train"] is None else [f"{len(found['train']):,} training windows"]
+        parts.append(f"{len(found['valid']):,} validation windows" if found["valid"] is not None
+                     else "no validation codes there, evaluation encodes its windows")
+        print(f"[generator] codes cache {codes_dir}: {'; '.join(parts)}", flush=True)
+        return found["train"], found["valid"]
+
+    def on_fresh_start(self) -> None:
+        count = int(self.config.train.level0_unigram_windows)
+        self.unigram = level0_unigram(self.vqvae, self.train_windows, count, int(self.config.seed),
+                                      codes=self.train_codes)
+        release_cached_memory(self.device)
+        print(
+            f"[generator] first-level unigram over {count} windows: "
+            f"{int((self.unigram > 0).sum())} of {self.unigram.numel()} codes in use",
+            flush=True,
+        )
+
+    def extra_state(self) -> dict:
+        return {
+            "level0_unigram": self.unigram,
+            "tokenizer_fingerprint": self.tokenizer_fingerprint,
+            "tokenizer_path": str(Path(self.config.tokenizer.path).resolve()),
+            # also the path from the working directory (symbolic links kept): the export looks there
+            # on another machine, where the resolved path above (in a container, say) does not exist
+            "tokenizer_relative_path": relative_to_working_directory(self.config.tokenizer.path),
+            "tokenizer_config": self.tokenizer_config,
+        }
+
+    def load_extra_state(self, state: dict) -> None:
+        if self.attention == "level":
+            # the mask is a buffer of the checkpoint, loaded after the layout was checked against the built model
+            level_layout(self.model)
+        if state["tokenizer_fingerprint"] != self.tokenizer_fingerprint:
+            raise ValueError(
+                f"{self.config.tokenizer.path} is not the tokenizer this run was trained on "
+                f"(it was {state['tokenizer_path']})"
+            )
+        self.unigram = state["level0_unigram"]
+
+    def training_module(self) -> torch.nn.Module:
+        """The model, or with `train.level_attention`, `train.flex_attention` or `train.loss_chunk_windows` a
+        `GeneratorForward` around it (then, with the chunked loss, the forward returns the hidden states:
+        `loss_from_hidden`)."""
+        if self.attention == "default" and not self.loss_chunk_windows:
+            return self.model
+        self.loss_from_hidden = self.loss_chunk_windows > 0
+        return GeneratorForward(self.model, self.device, attention=self.attention,
+                                return_hidden=self.loss_from_hidden)
+
+    def host_batch(self, step: int, micro: int, batch_size: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Micro-batch `micro` of update `step` in host memory: its token windows (or with a codes cache the cached
+        codes of the same windows) and its corruption draws (`corruption_replacements`, None without corruption).
+        Depends on nothing but its arguments: the windows are sampled statelessly and the corruption draws come
+        from a generator of their own, seeded from (seed, update, micro-batch), so it may run ahead
+        (`train.prefetch_batches`) and draws the same numbers as on time."""
+        if self.train_codes is None:
+            data = super().host_batch(step, micro, batch_size)
+        else:
+            data = torch.from_numpy(self.train_codes.get(self.train_indices(step, micro, batch_size)))
+        replacements = None
+        if any(rate > 0.0 for rate in self.rates):
+            noise = cpu_generator(int(self.config.seed), STREAM_CORRUPTION, step, micro)
+            # several processes: this process's rows of the corruption of the whole micro-batch
+            rows = None
+            if self.processes.enabled:
+                rows = (self.processes.rank * batch_size, self.processes.world_size * batch_size)
+            replacements = corruption_replacements(self.lengths, self.sizes, self.rates, noise, batch_size, rows)
+        return data, replacements
+
+    def micro_batch_loss(self, batch: tuple[torch.Tensor, torch.Tensor | None], step: int,
+                         micro: int) -> tuple[torch.Tensor, dict]:
+        data, replacements = batch
+        make = generator_inputs if self.train_codes is None else generator_inputs_from_codes
+        inputs, targets = make(self.vqvae, self.model, data, self.eos_token_id, self.rates, None, None, replacements)
+        with self.precision.autocast():
+            output = self.forward_model(inputs)
+        # the hidden states (a `GeneratorForward` with the chunked loss) or the logits (the model itself; also
+        # inside `eager_reference`, the eager model of `ncm-train benchmark --check-grads`)
+        if self.loss_from_hidden:
+            loss, per_position = chunked_generator_loss(self.model, output, targets, self.weights,
+                                                        self.loss_chunk_windows, self.precision.autocast)
+        else:
+            loss, per_position = generator_loss(output, targets, self.weights)
+        by_level = torch.stack([
+            chunk.mean() for chunk in torch.split(per_position, self.predicted_lengths)
+        ])
+        return loss, {"cross_entropy": per_position.mean(), "cross_entropy_by_level": by_level}
+
+    def evaluate(self) -> dict:
+        batch_size, max_windows = int(self.config.eval.batch_size), int(self.config.eval.max_windows)
+        if self.valid_codes is None:
+            batches = self.valid_windows.in_order(batch_size, max_windows)
+        else:
+            indices = self.valid_windows.evaluation_indices(max_windows)
+            batches = (self.valid_codes.get(indices[start : start + batch_size])
+                       for start in range(0, len(indices), batch_size))
+        metrics = generator_metrics(self.vqvae, self.model, batches, self.eos_token_id, self.precision,
+                                    encoded=self.valid_codes is not None)
+        return {
+            "valid_cross_entropy": metrics["cross_entropy"],
+            "valid_cross_entropy_by_level": metrics["cross_entropy_by_level"],
+            "valid_windows": metrics["windows"],
+        }
+
