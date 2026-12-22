@@ -46,6 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "directory holding one (pre-tokenizer files are taken from beside it); for a run "
                              "trained elsewhere, whose recorded path is gone. Refused unless it holds the "
                              "weights the generator was trained on")
+    export.add_argument("--weights", choices=["raw", "ema"],
+                        help="with --generator-run: which weights to export, the trained ones (raw) or their "
+                             "running average (ema, of a run trained with train.ema.enabled=true; refused when "
+                             "the checkpoint holds none). Default: ema when the checkpoint holds one, else raw")
     export.add_argument("--overwrite-tokenizer", action="store_true",
                         help="write tokenizer.pt even when the directory holds a generator.pt trained on other "
                              "tokenizer weights (that generator.pt then no longer matches)")
@@ -189,7 +193,7 @@ def _run(args: argparse.Namespace) -> None:
 
         try:
             export(args.out, tokenizer_run=args.tokenizer_run, generator_run=args.generator_run,
-                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer)
+                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer, weights=args.weights)
         except (FileExistsError, FileNotFoundError, ValueError) as error:
             raise SystemExit(f"ncm-train export: {error}") from error
     else:

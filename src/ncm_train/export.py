@@ -3,14 +3,20 @@
     <out>/tokenizer.pt     {"model": state_dict, "inference": {"config": {pre_tokenizer, vqvae}}}
     <out>/generator.pt     {"model": state_dict, "inference": {"level0_unigram": probabilities,
                                                                "config": {model, generation, checkpoints},
-                                                               "tokenizer_fingerprint": hash}}
+                                                               "tokenizer_fingerprint": hash,
+                                                               "weights": "raw" | "ema"}}
     <out>/config.yaml      the upstream model config (task, checkpoints, data, model, tokenizer, generation)
     <out>/generation.yaml  a config for upstream `generate.py` that points at config.yaml
     <out>/<pre-tokenizer files>, e.g. the BPE vocabulary and merges
 
-`tokenizer_fingerprint` is the one key the official files do not have: a hash of the weights of the
-tokenizer the generator was trained on. Upstream ignores it; `ncm-train check` and the export use it
-to refuse a `tokenizer.pt` / `generator.pt` pair that does not belong together.
+`tokenizer_fingerprint` and `weights` are the keys the official files do not have; upstream ignores
+them. The first is a hash of the weights of the tokenizer the generator was trained on: `ncm-train
+check` and the export use it to refuse a `tokenizer.pt` / `generator.pt` pair that does not belong
+together. The second says which weights `model` holds: `raw`, the weights the optimizer trained, or
+`ema`, their running average (`train.ema`; then `weights_ema` holds its decay, warm-up and number of
+updates; the decay and warm-up are those of the session that wrote the checkpoint, and a resume may have
+changed them along the way). The `model` state dict has the same keys either way. A run with an EMA is exported with the
+averaged weights unless `--weights raw`; a run without one has raw weights only.
 
 A generator export needs the tokenizer the run was trained on. It is taken from `--tokenizer` when
 given, else from the export directory, else from the path the run recorded (absolute), the path
@@ -42,6 +48,8 @@ from omegaconf import OmegaConf
 
 from ncm_train.checkpoint import atomic_save, latest_checkpoint, load_checkpoint, state_fingerprint
 from ncm_train.upstream import build_generator, build_vqvae, use_upstream, warn_if_other_commit
+from ncm_train.weight_ema import CHECKPOINT_KEY as EMA_STATE_KEY
+from ncm_train.weight_ema import averaged_state
 
 TOKENIZER_FILE = "tokenizer.pt"
 GENERATOR_FILE = "generator.pt"
@@ -51,6 +59,9 @@ UNIGRAM_REFERENCE = f"{GENERATOR_FILE}:inference.level0_unigram"
 FINGERPRINT_KEY = "tokenizer_fingerprint"
 # Where a generator run's tokenizer was, relative to the working directory of training (newer runs).
 RELATIVE_PATH_KEY = "tokenizer_relative_path"
+WEIGHTS_KEY = "weights"            # in generator.pt's `inference`: which weights `model` holds
+WEIGHTS_EMA_KEY = "weights_ema"    # with `ema`: {decay, warmup, updates} of the average
+WEIGHT_CHOICES = ("raw", "ema")
 STAGED_SUFFIX = ".staged"
 # The pre-tokenizer settings upstream rewrites to files inside the checkpoint directory,
 # and the name each file has under `checkpoints`.
@@ -299,11 +310,47 @@ def _stage_existing_tokenizer(out_dir: Path, generator: dict, staged: _Staged,
     return checkpoint
 
 
+def _choose_weights(checkpoint: dict, wanted: str | None, where: str) -> str:
+    """Which weights of a generator checkpoint to export: `wanted` (--weights) when given, else the weight
+    EMA when the checkpoint holds one, else the raw weights. Asking for an EMA that is not there is an error.
+    Prints the choice."""
+    if wanted is not None and wanted not in WEIGHT_CHOICES:
+        raise ValueError(f"weights must be raw or ema, got {wanted!r}")
+    saved = checkpoint["extra"].get(EMA_STATE_KEY)
+    if wanted == "ema" and saved is None:
+        raise ValueError(
+            f"--weights ema: {where} holds no weight EMA (the run was trained with train.ema.enabled=false). "
+            f"Leave --weights out to export its raw weights. Nothing was written.")
+    weights = wanted or ("ema" if saved is not None else "raw")
+    if weights == "ema":
+        note = ema_text(_ema_record(checkpoint))
+    elif saved is not None:
+        note = "--weights raw; the checkpoint also holds an EMA, exported by default"
+    else:
+        note = "the checkpoint holds no EMA"
+    print(f"[export] generator weights: {weights} ({note})", flush=True)
+    return weights
+
+
+def _ema_record(checkpoint: dict) -> dict:
+    """What an export says about the weight EMA it holds: the run's decay and warm-up (the values of the
+    session that wrote the checkpoint) and the number of EMA updates."""
+    options = (checkpoint["config"].get("train") or {}).get("ema") or {}
+    return {"decay": float(options["decay"]), "warmup": bool(options["warmup"]),
+            "updates": int(checkpoint["extra"][EMA_STATE_KEY]["updates"])}
+
+
+def ema_text(record: dict) -> str:
+    """An export's `weights_ema` record in words."""
+    return f"decay {record['decay']}{' with warm-up' if record['warmup'] else ''}, {record['updates']} updates"
+
+
 def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer: dict | None = None,
-                     given_tokenizer: str | Path | None = None) -> None:
+                     given_tokenizer: str | Path | None = None, weights: str = "raw") -> None:
     """Collect the files of a generator export into `staged`. `tokenizer` is the payload of a
     tokenizer exported in the same call; without it the tokenizer is looked up (`given_tokenizer`
-    first: the --tokenizer option)."""
+    first: the --tokenizer option). `weights` (`_choose_weights`): `raw` exports the checkpoint's model as
+    it is, `ema` the same state dict with the trainable parameters replaced by their running average."""
     config, extra = checkpoint["config"], checkpoint["extra"]
     if tokenizer is None:
         tokenizer = _stage_existing_tokenizer(out_dir, checkpoint, staged, given=given_tokenizer)
@@ -318,16 +365,20 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
     state = _float_cpu(checkpoint["model"])
     vqvae = build_vqvae(tokenizer_config["vqvae"])
     vqvae.load_state_dict(tokenizer["model"], strict=True)
-    build_generator(vqvae, model_config).load_state_dict(state, strict=True)
-
-    staged.payloads[GENERATOR_FILE] = {
-        "model": state,
-        "inference": {
-            "level0_unigram": extra["level0_unigram"].detach().cpu().float(),
-            "config": {"model": model_config, "generation": generation, "checkpoints": files},
-            FINGERPRINT_KEY: extra["tokenizer_fingerprint"],
-        },
+    model = build_generator(vqvae, model_config)
+    model.load_state_dict(state, strict=True)
+    inference = {
+        "level0_unigram": extra["level0_unigram"].detach().cpu().float(),
+        "config": {"model": model_config, "generation": generation, "checkpoints": files},
+        FINGERPRINT_KEY: extra["tokenizer_fingerprint"],
+        WEIGHTS_KEY: weights,
     }
+    if weights == "ema":
+        # through the model, so the keys, the buffers and any shared parameter are the raw state dict's
+        state = averaged_state(model, extra[EMA_STATE_KEY])
+        inference[WEIGHTS_EMA_KEY] = _ema_record(checkpoint)
+
+    staged.payloads[GENERATOR_FILE] = {"model": state, "inference": inference}
     full_config = {
         "task": config["task"],
         "checkpoints": files,
@@ -362,20 +413,25 @@ def _report(out_dir: Path, staged: _Staged) -> None:
 
 def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
            generator_run: str | Path | None = None, overwrite_tokenizer: bool = False,
-           tokenizer: str | Path | None = None) -> None:
+           tokenizer: str | Path | None = None, weights: str | None = None) -> None:
     """Export a tokenizer run, a generator run, or both into `out_dir`.
 
     With both, the generator run must have been trained on that tokenizer run; this is checked
     first, and the pair is then renamed into place together. `tokenizer` (a `tokenizer.pt`, or an
     export directory holding one and its pre-tokenizer files) names the tokenizer a generator run
     was trained on, for when the path the run recorded is gone (a run trained elsewhere); it must
-    hold the weights the generator was trained on.
+    hold the weights the generator was trained on. `weights` (--weights) chooses the generator's
+    weights: `raw`, or `ema` (the weight EMA of a run trained with `train.ema`, refused when the
+    checkpoint holds none); None takes the EMA when there is one, else the raw weights. The choice is
+    printed and written into `generator.pt`.
     """
     if tokenizer_run is None and generator_run is None:
         raise ValueError("Nothing to export: give a tokenizer run, a generator run, or both")
     if tokenizer is not None and (tokenizer_run is not None or generator_run is None):
         raise ValueError("--tokenizer names the tokenizer of a generator run: give it with --generator-run "
                          "and without --tokenizer-run")
+    if weights is not None and generator_run is None:
+        raise ValueError("--weights chooses the weights of a generator run: give it with --generator-run")
     given_tokenizer = tokenizer
     out_dir = Path(out_dir)
     tokenizer = _run_checkpoint(tokenizer_run, "tokenizer") if tokenizer_run is not None else None
@@ -386,12 +442,16 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
                 f"The generator run {generator_run} was not trained on the tokenizer of {tokenizer_run} "
                 f"(it was {generator['extra']['tokenizer_path']}). Nothing was written."
             )
+    if generator is not None:
+        weights = _choose_weights(generator, weights, f"the newest checkpoint of {generator_run}"
+                                  if Path(generator_run).is_dir() else str(generator_run))
     staged, payload = _Staged(), None
     if tokenizer is not None:
         staged, payload = _stage_tokenizer(
             tokenizer, out_dir, overwrite=overwrite_tokenizer, replaces_generator=generator is not None)
     if generator is not None:
-        _stage_generator(generator, out_dir, staged, tokenizer=payload, given_tokenizer=given_tokenizer)
+        _stage_generator(generator, out_dir, staged, tokenizer=payload, given_tokenizer=given_tokenizer,
+                         weights=weights)
     staged.install(out_dir)
     generator_path = out_dir / GENERATOR_FILE
     if tokenizer is not None and generator is None and generator_path.is_file():
@@ -406,12 +466,14 @@ def export_tokenizer(run: str | Path, out_dir: str | Path, overwrite: bool = Fal
     return Path(out_dir) / TOKENIZER_FILE
 
 
-def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path | None = None) -> Path:
+def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path | None = None,
+                     weights: str | None = None) -> Path:
     """Write `generator.pt`, `config.yaml` and `generation.yaml` of a generator run into `out_dir`.
 
     `out_dir` must already hold the tokenizer the generator was trained on, or that tokenizer must be
     `tokenizer` or at a path the run names (the recorded one, or the run config's `tokenizer.path`
-    from the current directory): it is then copied in, with its pre-tokenizer files.
+    from the current directory): it is then copied in, with its pre-tokenizer files. `weights`: see
+    `export`.
     """
-    export(out_dir, generator_run=run, tokenizer=tokenizer)
+    export(out_dir, generator_run=run, tokenizer=tokenizer, weights=weights)
     return Path(out_dir) / GENERATOR_FILE

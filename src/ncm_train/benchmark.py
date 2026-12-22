@@ -66,7 +66,7 @@ import torch
 # Parts of an update, in the order of the table. Names that start with two spaces are parts of the
 # model forward above them and are not added up again.
 PARTS = ("data", "encode", "corrupt", "level inputs", "forward", "  encoder", "  quantizer", "  decoder", "loss",
-         "backward", "grad clip", "optimizer")
+         "backward", "grad clip", "optimizer", "weight ema")
 
 _FORCED = ("log.every_steps=0", "eval.every_steps=0", "checkpoint.every_steps=0", "checkpoint.every_minutes=0",
            "train.time_limit_minutes=null", "train.deadline_unix=null")
@@ -308,6 +308,8 @@ def run_variant(config, warmup: int, steps: int, profile_steps: int) -> dict:
             _patch(stack, trainer, "save_checkpoint", lambda: "(not written: benchmark)")
             _patch(stack, trainer, "forward_model", timers.wrap("forward", trainer.forward_model))
             _patch(stack, trainer.optimizer, "step", timers.wrap("optimizer", trainer.optimizer.step))
+            if getattr(trainer, "weight_ema", None) is not None:  # train.ema: the average's update after the step
+                _patch(stack, trainer, "after_update", timers.wrap("weight ema", trainer.after_update))
             _patch(stack, torch.Tensor, "backward", timers.wrap("backward", torch.Tensor.backward))
             _patch(stack, torch.nn.utils, "clip_grad_norm_", timers.wrap("grad clip", torch.nn.utils.clip_grad_norm_))
             # the loss after the forward: the cross-entropy, and with train.loss_chunk_windows also the heads, which

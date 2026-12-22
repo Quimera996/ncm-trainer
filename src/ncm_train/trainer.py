@@ -343,6 +343,10 @@ class Trainer:
     def load_extra_state(self, state: dict) -> None:
         del state
 
+    def after_update(self) -> None:
+        """Runs once per update, after the optimizer step and before the update is logged, saved or
+        evaluated (every process calls it; `self.step` already counts the update)."""
+
     def synchronize_state(self) -> None:
         """With several processes, before a checkpoint: make state that each process keeps for its own
         part of the batch the same in all of them (every process calls it)."""
@@ -610,6 +614,7 @@ class Trainer:
             self.scaler.step(self.optimizer)
             self.scaler.update()
             self.step += 1
+            self.after_update()
             interval_steps += 1
             done = self.step == max_steps
 

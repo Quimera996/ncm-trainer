@@ -3,6 +3,12 @@ data/
 vendor/
 artifacts/
 runs/
+# The same four as symbolic links at the top (a link is not a directory, so the patterns above miss it; a
+# committed link would hold a local absolute path).
+/data
+/vendor
+/artifacts
+/runs
 
 # Virtualenvs
 .venv/

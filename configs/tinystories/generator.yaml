@@ -82,6 +82,15 @@ train:
     end: 0.2
   loss_alpha: 0.0                   # GUESS 2: level weights w_k ~ l_k^(-alpha); the paper finds 0..1 equal
   level0_unigram_windows: 65536     # training windows behind the first-level unigram (official: 65,536)
+  # Weight EMA of the generator (ncm_train/weight_ema.py, docs/dev-notes.md "Generator weight EMA"). Off: the
+  # paper does not describe one. Upstream labels its released TinyStories generator "15k EMA" and states no
+  # decay. On: the average is updated after every optimizer step, saved in the checkpoints, evaluated beside
+  # the raw weights and exported by default (`ncm-train export --weights raw|ema`).
+  ema:
+    enabled: false
+    decay: 0.999                    # GUESS 7: neither the paper nor upstream states a decay
+    warmup: true                    # decay min(decay, (1 + n) / (10 + n)) at EMA update n (our choice); false: constant
+    device: cpu                     # cpu: in host memory, no GPU memory | model: one more copy on the model's device
   lr:
     peak: 3.0e-4
     floor: 3.0e-5

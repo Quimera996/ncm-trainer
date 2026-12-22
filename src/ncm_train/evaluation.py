@@ -18,9 +18,94 @@ from ncm_train.runtime import Precision
 from ncm_train.upstream import codebook_sizes, encode_chunk_size, level_lengths
 
 
+def entropy_of_counts(counts) -> float:
+    """Entropy, in nats, of the distribution that `counts` (how often each outcome occurred) estimates."""
+    counts = np.asarray(counts, dtype=np.float64).reshape(-1)
+    counts = counts[counts > 0]
+    if counts.size == 0:
+        raise ValueError("No counts")
+    shares = counts / counts.sum()
+    return float(-(shares * np.log(shares)).sum())
+
+
+class LeftNeighbourCounts:
+    """How often each (code to the left, code) pair occurs at one level, over the windows added so far.
+
+    From these counts: the conditional entropy of a code given the code to its left at the same level,
+    H(pairs) - H(left codes), in nats. The left codes are those of the pairs: every position of a window
+    but the last. Pairs never cross a window boundary.
+
+    The estimate is biased low on few windows. There are codebook size squared possible pairs (16.8
+    million at 4,096 codes), far more than a few thousand windows show, and an entropy estimated from
+    counts cannot exceed the logarithm of the number of pairs counted. So the number compares tokenizers
+    measured on the same windows; it is not the entropy of the code source.
+
+    Only pairs that occur are stored (their ids and counts, merged whenever `COMPACT_AT` new pairs have
+    come in), so memory follows the number of distinct pairs seen, not the square of the codebook size.
+    """
+
+    COMPACT_AT = 1 << 22
+
+    def __init__(self, codebook_size: int):
+        self.codebook_size = int(codebook_size)
+        self._ids = np.empty(0, dtype=np.int64)
+        self._counts = np.empty(0, dtype=np.int64)
+        self._pending: list[np.ndarray] = []
+        self._pending_pairs = 0
+
+    def add(self, codes) -> None:
+        """Count the pairs of `codes`, [windows, level length] code ids of one level."""
+        codes = np.asarray(codes, dtype=np.int64)
+        if codes.ndim != 2:
+            raise ValueError(f"codes must be [windows, level length], got shape {codes.shape}")
+        if codes.size and (codes.min() < 0 or codes.max() >= self.codebook_size):
+            raise ValueError(f"codes must be in 0..{self.codebook_size - 1}")
+        if codes.shape[1] < 2 or codes.shape[0] == 0:
+            return
+        self._pending.append((codes[:, :-1] * self.codebook_size + codes[:, 1:]).reshape(-1))
+        self._pending_pairs += self._pending[-1].size
+        if self._pending_pairs >= self.COMPACT_AT:
+            self._compact()
+
+    def _compact(self) -> None:
+        if not self._pending:
+            return
+        ids, counts = np.unique(np.concatenate(self._pending), return_counts=True)
+        self._pending, self._pending_pairs = [], 0
+        if self._ids.size:
+            ids, inverse = np.unique(np.concatenate([self._ids, ids]), return_inverse=True)
+            counts = np.bincount(inverse.reshape(-1), weights=np.concatenate([self._counts, counts]),
+                                 minlength=ids.size).astype(np.int64)
+        self._ids, self._counts = ids, counts.astype(np.int64)
+
+    @property
+    def pairs(self) -> int:
+        """The number of pairs counted."""
+        self._compact()
+        return int(self._counts.sum())
+
+    def conditional_entropy(self) -> float | None:
+        """H(code | code to its left) in nats; None when no pair was counted (a level of one code)."""
+        self._compact()
+        if self._counts.size == 0:
+            return None
+        left = np.bincount(self._ids // self.codebook_size, weights=self._counts, minlength=self.codebook_size)
+        # never below 0 in exact arithmetic; the two sums round apart by a few ulp
+        return max(0.0, entropy_of_counts(self._counts) - entropy_of_counts(left))
+
+
+def entropy_given_left(codes, codebook_size: int) -> float | None:
+    """Conditional entropy, in nats, of a code given the code to its left, estimated from the pair counts of
+    `codes` ([windows, level length] code ids of one level): H(pairs) - H(left codes). None when the level
+    has one code per window. See `LeftNeighbourCounts` for the bias of the estimate."""
+    counts = LeftNeighbourCounts(codebook_size)
+    counts.add(codes)
+    return counts.conditional_entropy()
+
+
 @torch.no_grad()
 def tokenizer_metrics(vqvae: torch.nn.Module, batches: Iterable[np.ndarray], per_level: bool = True,
-                      ignore_token_id: int | None = None) -> dict:
+                      ignore_token_id: int | None = None, code_entropy: bool = False) -> dict:
     """Reconstruction and codebook use of a tokenizer on fixed windows.
 
     Positions holding `ignore_token_id` (the pad token) are not text: they are left out of accuracy
@@ -31,6 +116,14 @@ def tokenizer_metrics(vqvae: torch.nn.Module, batches: Iterable[np.ndarray], per
     accuracy_by_level     the same accuracy when only levels 1..k are decoded (cumulative)
     utilization_by_level  share of each level's codebook entries chosen at least once on these windows
     perplexity_by_level   perplexity of each level's code distribution, as a share of the codebook size
+
+    With `code_entropy` (`ncm-train check`), from the code counts of these windows, pad positions included:
+
+    code_entropy_by_level             entropy of each level's code distribution, in nats
+    code_entropy_given_left_by_level  entropy of a code given the code to its left at the same level, in
+                                      nats: H(pairs) - H(left codes); None for a level of one code. Biased
+                                      low on few windows (`LeftNeighbourCounts`): it compares tokenizers
+                                      measured on the same windows.
     """
     was_training = vqvae.training
     vqvae.eval()
@@ -38,6 +131,7 @@ def tokenizer_metrics(vqvae: torch.nn.Module, batches: Iterable[np.ndarray], per
     lengths, sizes = level_lengths(vqvae), codebook_sizes(vqvae)
     correct = torch.zeros(len(lengths), dtype=torch.float64)
     counts = [torch.zeros(size, dtype=torch.float64) for size in sizes]
+    neighbours = [LeftNeighbourCounts(size) for size in sizes] if code_entropy else None
     cross_entropy, tokens_seen, ignored, windows_seen = 0.0, 0, 0, 0
     chunk = encode_chunk_size(vqvae)
     for batch in batches:
@@ -55,6 +149,8 @@ def tokenizer_metrics(vqvae: torch.nn.Module, batches: Iterable[np.ndarray], per
             for level, (length, size) in enumerate(zip(lengths, sizes, strict=True)):
                 flat = codes[:, offset : offset + length].reshape(-1).cpu()
                 counts[level] += torch.bincount(flat, minlength=size).double()
+                if neighbours is not None:
+                    neighbours[level].add(flat.reshape(-1, length).numpy())
                 offset += length
             tokens_seen += int(counted.sum())
             ignored += tokens.numel() - int(counted.sum())
@@ -82,6 +178,9 @@ def tokenizer_metrics(vqvae: torch.nn.Module, batches: Iterable[np.ndarray], per
     }
     if per_level:
         result["accuracy_by_level"] = by_level
+    if neighbours is not None:
+        result["code_entropy_by_level"] = [entropy_of_counts(c.numpy()) for c in counts]
+        result["code_entropy_given_left_by_level"] = [n.conditional_entropy() for n in neighbours]
     return result
 
 

@@ -121,6 +121,11 @@ train:
     end: 0.2
   loss_alpha: 0.0
   level0_unigram_windows: 65536
+  ema:                       # a running average of the weights, beside the trained ones (ncm_train/weight_ema.py)
+    enabled: false           # true: update it after every optimizer step, save it, evaluate it, export it
+    decay: 0.999             # GUESS: neither the paper nor upstream states a decay
+    warmup: true             # true: decay min(decay, (1 + n) / (10 + n)) at EMA update n; false: constant decay
+    device: cpu              # cpu: in host memory (no GPU memory) | model: on the model's device
 """
 
 
@@ -268,6 +273,11 @@ LEGACY_VALUES = {
         "train.level_attention": False,
         "train.flex_attention": False,
         "train.loss_chunk_windows": 0,
+        # no weight EMA before train.ema; with it off the other three keys do nothing (today's defaults)
+        "train.ema.enabled": False,
+        "train.ema.decay": 0.999,
+        "train.ema.warmup": True,
+        "train.ema.device": "cpu",
     },
 }
 # Keys whose absence changes nothing whatever their default is: filled with today's default.
@@ -349,7 +359,7 @@ def _validate(config: DictConfig) -> None:
     from ncm_train.schedule import SHAPES
 
     blocks = ["data", "data.window", "train", "train.lr", "train.optimizer", "log", "checkpoint", "eval", "upstream"]
-    blocks += ["train.kmeans_init"] if config.stage == "tokenizer" else ["tokenizer", "train.corruption"]
+    blocks += ["train.kmeans_init"] if config.stage == "tokenizer" else ["tokenizer", "train.corruption", "train.ema"]
     for key in blocks:
         value = OmegaConf.select(config, key)
         if not isinstance(value, DictConfig):
@@ -473,6 +483,16 @@ def _validate(config: DictConfig) -> None:
         _number(config, "train.corruption.start", minimum=0, maximum=1)
         _number(config, "train.corruption.end", minimum=0, maximum=1)
         _number(config, "train.loss_alpha")
+        # checked with the EMA off too: a typo should not wait for the day it is on
+        from ncm_train.weight_ema import DEVICES as EMA_DEVICES
+
+        for key in ("train.ema.enabled", "train.ema.warmup"):
+            if not isinstance(OmegaConf.select(config, key), bool):
+                raise ValueError(f"{key} must be true or false, got {OmegaConf.select(config, key)!r}")
+        _number(config, "train.ema.decay", minimum=0)
+        if float(config.train.ema.decay) >= 1:
+            raise ValueError(f"train.ema.decay must be below 1, got {config.train.ema.decay!r}")
+        _choice(config, "train.ema.device", EMA_DEVICES)
 
 
 def _unknown_keys(defaults: DictConfig, config: DictConfig, prefix: str = "") -> list[str]:

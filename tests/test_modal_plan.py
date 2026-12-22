@@ -1381,3 +1381,190 @@ def test_r3_9_a_failed_training_call_still_gets_the_continue_command():
 
 def test_r3_5_the_dev_notes_say_launches_come_from_one_checkout():
     assert "one checkout at a time" in " ".join((REPO_ROOT / "docs" / "dev-notes.md").read_text().split())
+
+
+# --- generator weight EMA (train.ema) ---------------------------------------------------------------------
+
+
+def test_the_export_command_passes_the_weights_choice_on():
+    assert plan.export_command("py", "artifacts/x", "", "runs/g", False) == [
+        "py", "-m", "ncm_train.cli", "export", "--out", "artifacts/x", "--generator-run", "runs/g"]
+    assert plan.export_command("py", "artifacts/x", "runs/t", "runs/g", True, "raw") == [
+        "py", "-m", "ncm_train.cli", "export", "--out", "artifacts/x", "--tokenizer-run", "runs/t",
+        "--generator-run", "runs/g", "--weights", "raw", "--overwrite-tokenizer"]
+    assert plan.export_command("py", "artifacts/x", generator_run="runs/g", weights="ema")[-2:] == ["--weights", "ema"]
+    assert "--weights" not in plan.export_command("py", "artifacts/x", "runs/t", "", False, "")
+    with pytest.raises(plan.GuardError, match="--weights must be raw or ema, got 'best'"):
+        plan.export_command("py", "artifacts/x", "", "runs/g", False, "best")
+    with pytest.raises(plan.GuardError, match="--weights chooses the weights of a generator run"):
+        plan.export_command("py", "artifacts/x", "runs/t", "", False, "raw")
+
+
+def test_the_export_command_is_one_ncm_train_export_accepts(tmp_path):
+    """Every option the job's command uses exists in `ncm-train export`, --weights with both values."""
+    from ncm_train.cli import build_parser
+
+    for weights in ("raw", "ema", ""):
+        command = plan.export_command("py", "artifacts/x", "runs/t", "runs/g", True, weights)
+        parsed = build_parser().parse_args(command[3:])
+        assert parsed.command == "export" and parsed.weights == (weights or None)
+        assert (parsed.out, parsed.tokenizer_run, parsed.generator_run, parsed.overwrite_tokenizer) == \
+            ("artifacts/x", "runs/t", "runs/g", True)
+
+
+def test_a_config_with_a_weight_ema_is_recognised():
+    on = OmegaConf.create({"train": {"ema": {"enabled": True, "decay": 0.999}}})
+    off = OmegaConf.create({"train": {"ema": {"enabled": False}}})
+    assert plan.weight_ema_enabled(on) is True and plan.weight_ema_enabled(off) is False
+    # a tokenizer config, or one from before the option: no block, no EMA
+    assert plan.weight_ema_enabled(OmegaConf.create({"train": {"max_steps": 5}})) is False
+    assert plan.weight_ema_enabled(OmegaConf.create({"stage": "tokenizer"})) is False
+    assert plan.weight_ema_enabled(FakeOps().loaded) is False
+    for name, expected in (("generator.yaml", False), ("generator_ablation.yaml", False)):
+        shipped = OmegaConf.load(REPO_ROOT / "configs" / "tinystories" / name)
+        assert plan.weight_ema_enabled(shipped) is expected
+        shipped.train.ema.enabled = True
+        assert plan.weight_ema_enabled(shipped) is True
+
+
+def test_an_evaluation_of_a_run_with_a_weight_ema_is_priced_as_two_passes():
+    plain = plan.estimate_evaluation("H100", "generator", 10000, 2048, max_hours=0.5)
+    both = plan.estimate_evaluation("H100", "generator", 10000, 2048, max_hours=0.5, weight_ema=True)
+    one_pass = 2048 / (3 * 433) / 3600
+    assert (plain.passes, both.passes) == (1, 2) and plan.EMA_EVALUATION_PASSES == 2
+    assert plain.hours == pytest.approx(one_pass + 5 / 60)
+    assert both.hours == pytest.approx(2 * one_pass + 5 / 60)  # the start-up once, the windows twice
+    assert both.expected_cost == pytest.approx(both.hours * plan.hourly_rate("H100"))
+    assert both.expected_cost > plain.expected_cost
+    text = plan.format_evaluation_estimate(both)
+    assert "2,048 windows, 2 passes (train.ema.enabled: the raw and the averaged weights" in text
+    assert f"expected {both.hours:.2f} h" in text
+    # priced as one pass, the job still follows the checkpoint: the two-pass figure stands next to it
+    plain_text = plan.format_evaluation_estimate(plain)
+    assert "passes" not in plain_text and f"expected {plain.hours:.2f} h" in plain_text
+    assert (f"With a weight EMA: a checkpoint that holds one is scored twice (raw and EMA weights), whatever the "
+            f"config says: expected {both.hours:.2f} h, ${both.expected_cost:.2f}; set --max-hours for that") \
+        in plain_text
+    lines = plain_text.splitlines()
+    assert lines[-2].startswith("With a weight EMA:") and lines[-1].startswith("Maximum:")
+    assert lines[-3].startswith("This job:")
+    assert "With a weight EMA" not in text, "already priced as two passes"
+    # the figure is capped at the max hours like the job's own; a tokenizer has no weight EMA: no such line
+    long_one = plan.estimate_evaluation("T4", "generator", 5, 0, max_hours=0.05)
+    assert f"${0.05 * plan.hourly_rate('T4'):.2f}; set --max-hours" in plan.format_evaluation_estimate(long_one)
+    tokenizer = plan.estimate_evaluation("H100", "tokenizer", 30000, 2048, max_hours=0.5)
+    assert "With a weight EMA" not in plan.format_evaluation_estimate(tokenizer)
+    assert "With a weight EMA" in plan.format_evaluation_estimate(plain, max_hours_given=False)
+    everything = plan.estimate_evaluation("T4", "generator", 5, 0, max_hours=24, weight_ema=True)
+    assert everything.hours == pytest.approx(2 * plan.ALL_VALIDATION_WINDOWS / (3 * 19) / 3600 + 5 / 60)
+    # training with evaluations (not what Modal jobs do, but the estimate knows it): each one twice
+    once = plan.estimate("H100", "generator", 0, 10000, 1024, max_hours=24, eval_every=1000, eval_windows=2048)
+    twice = plan.estimate("H100", "generator", 0, 10000, 1024, max_hours=24, eval_every=1000, eval_windows=2048,
+                          weight_ema=True)
+    assert twice.total_hours - once.total_hours == pytest.approx(10 * one_pass)
+
+
+def test_a_run_with_a_weight_ema_is_estimated_with_its_larger_checkpoints():
+    assert plan.CHECKPOINT_GB["generator"] == 1.07 and plan.CHECKPOINT_GB_WITH_EMA["generator"] == 1.42
+    assert plan.checkpoint_gb("generator") == 1.07 and plan.checkpoint_gb("generator", True) == 1.42
+    assert plan.checkpoint_gb("tokenizer", True) == plan.checkpoint_gb("tokenizer") == 0.36  # it has no weight EMA
+    assert plan.save_seconds("generator") == 7 and plan.save_seconds("tokenizer", True) == 7
+    assert plan.save_seconds("generator", True) == pytest.approx(7 * 1.42 / 1.07)
+
+    options = {"max_hours": 8, "checkpoint_minutes": 5, "milestone_every": 1000, "checkpoint_keep": 2}
+    plain = plan.estimate("H100", "generator", 0, 10000, 1024, **options)
+    averaged = plan.estimate("H100", "generator", 0, 10000, 1024, **options, weight_ema=True)
+    assert plain.weight_ema is False and averaged.weight_ema is True
+    assert plain.storage_gb == pytest.approx(12 * 1.07) and averaged.storage_gb == pytest.approx(12 * 1.42)
+    saves = int(10000 * 1024 / 433 // 300) + 1
+    assert plain.save_hours == pytest.approx(saves * 7 / 3600)
+    assert averaged.save_hours == pytest.approx(saves * 7 * 1.42 / 1.07 / 3600)
+    assert averaged.total_hours - plain.total_hours == pytest.approx(averaged.save_hours - plain.save_hours)
+    assert averaged.expected_cost > plain.expected_cost
+    text, plain_text = plan.format_estimate(averaged, 64, True), plan.format_estimate(plain, 64, True)
+    assert "~9.29 s each with the volume commit" in text and "~7 s each with the volume commit" in plain_text
+    assert "about 17.0 GB on ncm-runs" in text and "about 12.8 GB on ncm-runs" in plain_text
+    assert "Weight EMA:        train.ema.enabled: 1.42 GB per checkpoint instead of 1.07" in text
+    assert "not measured" in text and "Weight EMA" not in plain_text
+    assert text.index("Storage:") < text.index("Weight EMA:") < text.index("This job:")
+
+
+def test_the_training_launch_reads_the_weight_ema_from_the_loaded_config():
+    plain_ops, ema_ops = FakeOps(), FakeOps()
+    ema_ops.loaded.train.ema = {"enabled": True, "decay": 0.999, "warmup": True, "device": "cpu"}
+    (_, plain), (launched, averaged) = _start(plain_ops), _start(ema_ops)
+    assert launched.call_id == "fc-NEW"
+    assert "Weight EMA:        train.ema.enabled: 1.42 GB per checkpoint" in averaged and "Weight EMA" not in plain
+    assert "about 5.7 GB on ncm-runs" in averaged and "about 4.3 GB on ncm-runs" in plain  # 2 milestones + keep 2
+    assert "~9.29 s each" in averaged and "~7 s each" in plain
+    off_ops = FakeOps()
+    off_ops.loaded.train.ema = {"enabled": False, "decay": 0.999, "warmup": True, "device": "cpu"}
+    assert "Weight EMA" not in _start(off_ops)[1]
+
+
+@needs_modal
+def test_the_modal_export_takes_weights_and_refuses_a_wrong_choice_before_anything_starts(monkeypatch, capsys):
+    import modal_app
+
+    launched = []
+    monkeypatch.setattr(plan, "launch", lambda ops, say, function, args, **options: launched.append(
+        (function, args, options)))
+    parser = modal_app._parser()
+    given = vars(parser.parse_args(["export", "--out", "artifacts/x", "--generator-run", "runs/g", "--weights",
+                                    "raw"]))
+    assert given["weights"] == "raw" and given["function"] is modal_app.export
+    assert vars(parser.parse_args(["export", "--out", "artifacts/x", "--generator-run", "runs/g"]))["weights"] == ""
+    with pytest.raises(SystemExit):
+        parser.parse_args(["export", "--out", "artifacts/x", "--generator-run", "runs/g", "--weights", "best"])
+
+    modal_app.main(["export", "--out", "artifacts/x", "--generator-run", "runs/g", "--weights", "raw"])
+    modal_app.export(out="artifacts/y", generator_run="runs/g", weights="ema")
+    modal_app.export(out="artifacts/z", tokenizer_run="runs/t", generator_run="runs/g")
+    assert [(function, args) for function, args, _ in launched] == [
+        ("export_job", ["artifacts/x", "", "runs/g", False, "raw"]),
+        ("export_job", ["artifacts/y", "", "runs/g", False, "ema"]),
+        ("export_job", ["artifacts/z", "runs/t", "runs/g", False, ""])]
+    assert all(options["gpu"] is None and options["max_hours"] is None for _, _, options in launched)
+    # the arguments a job receives make the command it runs
+    assert plan.export_command("py", *launched[0][1])[-2:] == ["--weights", "raw"]
+    assert "--weights" not in plan.export_command("py", *launched[2][1])
+    del launched[:]
+    with pytest.raises(SystemExit, match="--weights chooses the weights of a generator run"):
+        modal_app.export(out="artifacts/x", tokenizer_run="runs/t", weights="raw")
+    with pytest.raises(SystemExit, match="--weights must be raw or ema"):
+        modal_app.export(out="artifacts/x", generator_run="runs/g", weights="best")
+    assert launched == [], "refused before the launch: nothing deployed, nothing spawned"
+    # the job builds its command with plan.export_command from the same five arguments, weights last and optional
+    source = (REPO_ROOT / "cloud" / "modal_app.py").read_text()
+    job = source[source.index("def export_job("):source.index("def evaluate_job(")]
+    assert job.startswith("def export_job(out: str, tokenizer_run: str, generator_run: str, "
+                          "overwrite_tokenizer: bool,\n               weights: str = \"\") -> int:")
+    assert "plan.export_command(sys.executable, out, tokenizer_run, generator_run, overwrite_tokenizer, weights)" \
+        in job
+
+
+@needs_modal
+def test_the_modal_evaluation_is_priced_from_the_configs_weight_ema(monkeypatch, capsys):
+    import modal_app
+
+    launched = []
+    monkeypatch.setattr(plan, "launch", lambda ops, say, function, args, **options: launched.append(
+        (function, args, options)))
+    monkeypatch.setattr(modal_app, "_volume_files", lambda path, volume=None: [
+        types.SimpleNamespace(path="runs/tinystories/generator/checkpoints/step_00010000.pt")])
+    monkeypatch.setattr(modal_app, "_volume_text", lambda path, volume=None: "")
+    monkeypatch.setattr(modal_app, "_calls", lambda target, now=None: [])
+    arguments = {"config": "configs/tinystories/generator.yaml", "gpu": "H100", "max_hours": 0.25, "yes": True}
+    modal_app.evaluate(**arguments)
+    plain = capsys.readouterr().out
+    modal_app.evaluate(**arguments, overrides="train.ema.enabled=true")
+    averaged = capsys.readouterr().out
+    one_pass = 2048 / (3 * 433) / 3600
+    assert "2,048 windows\n" in plain and f"expected {one_pass + 5 / 60:.2f} h" in plain
+    assert f"scored twice (raw and EMA weights), whatever the config says: expected {2 * one_pass + 5 / 60:.2f} h" \
+        in plain and "With a weight EMA" not in averaged
+    assert "2,048 windows, 2 passes (train.ema.enabled" in averaged
+    rate = plan.hourly_rate("H100")
+    assert f"${(one_pass + 5 / 60) * rate:.2f}" in plain and f"${(2 * one_pass + 5 / 60) * rate:.2f}" in averaged
+    assert [(function, args[1], args[3]) for function, args, _ in launched] == [
+        ("evaluate_job", [], 10000), ("evaluate_job", ["train.ema.enabled=true"], 10000)]

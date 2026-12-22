@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import torch
+from omegaconf import OmegaConf
 
 from ncm_train.checkpoint import load_checkpoint, state_fingerprint
 from ncm_train.codes_cache import CodesCache, open_codes
@@ -19,6 +20,8 @@ from ncm_train.losses import generator_loss, position_weights
 from ncm_train.runtime import cpu_generator, no_autocast, release_cached_memory
 from ncm_train.trainer import Trainer
 from ncm_train.upstream import build_generator, build_vqvae, codebook_sizes, encode_codes, level_lengths
+from ncm_train.weight_ema import CHECKPOINT_KEY as EMA_STATE_KEY
+from ncm_train.weight_ema import WeightEma
 
 
 def load_frozen_tokenizer(path: str | Path, device: torch.device) -> tuple[torch.nn.Module, dict, str]:
@@ -115,6 +118,10 @@ class GeneratorTrainer(Trainer):
                   "builds the whole score matrix of every layer, slower and larger than the default attention",
                   flush=True)
         self.unigram: torch.Tensor | None = None
+        # train.ema: the running average of the weights; made at a fresh start or from a checkpoint, in the first
+        # process only (the weights are the same in every process after each update). `ncm-train evaluate` takes
+        # it from the checkpoint it scores, whatever train.ema.enabled says
+        self.weight_ema: WeightEma | None = None
         self.train_codes: CodesCache | None = None
         self.valid_codes: CodesCache | None = None
         if config.data.codes_dir:
@@ -147,9 +154,30 @@ class GeneratorTrainer(Trainer):
             f"{int((self.unigram > 0).sum())} of {self.unigram.numel()} codes in use",
             flush=True,
         )
+        if self.ema_enabled and self.processes.is_main:
+            self.weight_ema = self._new_weight_ema()  # a copy of the initial weights
+            options = self.config.train.ema
+            size = sum(t.numel() * t.element_size() for t in self.weight_ema.average.values()) / 1e6
+            print(f"[generator] weight EMA: decay {float(options.decay)}"
+                  f"{' with warm-up' if options.warmup else ''}, {size:.0f} MB on {self.weight_ema.device}",
+                  flush=True)
+
+    @property
+    def ema_enabled(self) -> bool:
+        return bool(OmegaConf.select(self.config, "train.ema.enabled", default=False))
+
+    def _new_weight_ema(self, state: dict | None = None) -> WeightEma:
+        """The average with the config's settings: a copy of the current weights, or a checkpoint's average."""
+        options = self.config.train.ema
+        return WeightEma(self.model, float(options.decay), bool(options.warmup),
+                         self.device if options.device == "model" else "cpu", state=state)
+
+    def after_update(self) -> None:
+        if self.weight_ema is not None:
+            self.weight_ema.update(self.model)
 
     def extra_state(self) -> dict:
-        return {
+        state = {
             "level0_unigram": self.unigram,
             "tokenizer_fingerprint": self.tokenizer_fingerprint,
             "tokenizer_path": str(Path(self.config.tokenizer.path).resolve()),
@@ -158,6 +186,9 @@ class GeneratorTrainer(Trainer):
             "tokenizer_relative_path": relative_to_working_directory(self.config.tokenizer.path),
             "tokenizer_config": self.tokenizer_config,
         }
+        if self.weight_ema is not None:
+            state[EMA_STATE_KEY] = self.weight_ema.state_dict()
+        return state
 
     def load_extra_state(self, state: dict) -> None:
         if self.attention == "level":
@@ -169,6 +200,37 @@ class GeneratorTrainer(Trainer):
                 f"(it was {state['tokenizer_path']})"
             )
         self.unigram = state["level0_unigram"]
+        self._load_weight_ema(state.get(EMA_STATE_KEY))
+
+    def _load_weight_ema(self, saved: dict | None) -> None:
+        """Take over the checkpoint's weight EMA.
+
+        Training (a resume): a run has an EMA from its first update or never, so `train.ema.enabled` must
+        say what the checkpoint holds (every process checks; the first one loads).
+
+        `ncm-train evaluate` (`evaluate_only`): the checkpoint decides, whatever `train.ema.enabled` says.
+        When it holds an EMA both weights are scored, when it holds none the raw weights alone; a line says
+        so when the config says otherwise. `train.ema.device` still places the average."""
+        if self.evaluate_only:
+            if self.ema_enabled != (saved is not None):
+                print(f"[generator] train.ema.enabled is {str(self.ema_enabled).lower()}, the checkpoint holds "
+                      f"{'a' if saved is not None else 'no'} weight EMA: scoring "
+                      f"{'the raw and the averaged weights' if saved is not None else 'the raw weights only'}",
+                      flush=True)
+            self.weight_ema = None if saved is None else self._new_weight_ema(saved)
+            return
+        if self.ema_enabled and saved is None:
+            raise ValueError(
+                "the checkpoint holds no weight EMA, but train.ema.enabled is true: an EMA cannot start in the "
+                "middle of a run (it would start from the weights of this checkpoint, not average the run). "
+                "Continue with train.ema.enabled=false, or start a new run with the EMA on")
+        if not self.ema_enabled and saved is not None:
+            raise ValueError(
+                "the checkpoint holds a weight EMA, but train.ema.enabled is false: continuing would drop it. "
+                "Pass train.ema.enabled=true as when the run was started (`ncm-train export --weights raw` exports "
+                "the raw weights of such a run)")
+        if saved is not None and self.processes.is_main:
+            self.weight_ema = self._new_weight_ema(saved)
 
     def training_module(self) -> torch.nn.Module:
         """The model, or with `train.level_attention`, `train.flex_attention` or `train.loss_chunk_windows` a
@@ -219,19 +281,34 @@ class GeneratorTrainer(Trainer):
         ])
         return loss, {"cross_entropy": per_position.mean(), "cross_entropy_by_level": by_level}
 
-    def evaluate(self) -> dict:
+    def _validation_batches(self):
+        """The validation windows of one evaluation pass, in order (their cached codes with a codes cache)."""
         batch_size, max_windows = int(self.config.eval.batch_size), int(self.config.eval.max_windows)
         if self.valid_codes is None:
-            batches = self.valid_windows.in_order(batch_size, max_windows)
-        else:
-            indices = self.valid_windows.evaluation_indices(max_windows)
-            batches = (self.valid_codes.get(indices[start : start + batch_size])
-                       for start in range(0, len(indices), batch_size))
-        metrics = generator_metrics(self.vqvae, self.model, batches, self.eos_token_id, self.precision,
-                                    encoded=self.valid_codes is not None)
-        return {
+            return self.valid_windows.in_order(batch_size, max_windows)
+        indices = self.valid_windows.evaluation_indices(max_windows)
+        return (self.valid_codes.get(indices[start : start + batch_size])
+                for start in range(0, len(indices), batch_size))
+
+    def _validation_metrics(self) -> dict:
+        return generator_metrics(self.vqvae, self.model, self._validation_batches(), self.eos_token_id,
+                                 self.precision, encoded=self.valid_codes is not None)
+
+    def evaluate(self) -> dict:
+        """Validation cross-entropy of the weights being trained; with a weight EMA also of the averaged
+        weights, on the same windows (`valid_cross_entropy_ema`, a second pass). For that pass the average is
+        copied into the model and the model's own weights are put back afterwards, bit for bit
+        (`WeightEma.swapped_into`)."""
+        metrics = self._validation_metrics()
+        result = {
             "valid_cross_entropy": metrics["cross_entropy"],
             "valid_cross_entropy_by_level": metrics["cross_entropy_by_level"],
             "valid_windows": metrics["windows"],
         }
+        if self.weight_ema is not None:
+            with self.weight_ema.swapped_into(self.model):
+                averaged = self._validation_metrics()
+            result["valid_cross_entropy_ema"] = averaged["cross_entropy"]
+            result["valid_cross_entropy_ema_by_level"] = averaged["cross_entropy_by_level"]
+        return result
 

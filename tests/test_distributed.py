@@ -53,8 +53,10 @@ def _train(config, resume=False, scaler=False):
     if scaler:  # the FP16 path on the CPU: a scaled loss, scaled gradients, unscaled before clipping
         trainer.scaler = torch.amp.GradScaler("cpu", enabled=True, init_scale=1024.0)
     summary = trainer.fit()
+    ema = getattr(trainer, "weight_ema", None)  # the generator's weight EMA (train.ema), kept by process 0
     return {"summary": summary, "model": cpu_state(trainer.model), "optimizer": trainer.optimizer.state_dict(),
-            "scale": trainer.scaler.get_scale() if trainer.scaler.is_enabled() else None}
+            "scale": trainer.scaler.get_scale() if trainer.scaler.is_enabled() else None,
+            "ema": None if ema is None else ema.state_dict()}
 
 
 def _worker(rank, world_size, port, out_dir, config, resume, scaler):
@@ -271,6 +273,43 @@ def test_two_generator_processes_train_what_one_process_trains(cached, dataset, 
     assert_same_training(single, results[0])
     assert_same_records(tmp_path / "one", tmp_path / "two")
     assert sorted(p.name for p in (tmp_path / "two").iterdir()) == ["checkpoints", "metrics.jsonl"]
+
+
+def test_two_generator_processes_keep_one_weight_ema_the_one_of_one_process(dataset, trained_tokenizer, tmp_path):
+    """train.ema with two processes: process 0 alone keeps the average (the weights are the same in both
+    after every update), it is one process's average up to the order of float sums, the checkpoint holds
+    it, and one process resumes from it. An evaluation of both weights runs every 3 updates."""
+    def make(run_dir, batch_size, **train):
+        config = tiny_generator(dataset, run_dir, trained_tokenizer["path"], batch_size, **train)
+        config.train.ema.enabled = True
+        return config
+
+    single = _train(make(tmp_path / "one", 2 * PER_PROCESS))
+    results = train_in_processes(make(tmp_path / "two", PER_PROCESS), tmp_path / "results")
+    assert_same_processes(results)
+    assert_same_training(single, results[0])
+    assert_same_records(tmp_path / "one", tmp_path / "two")
+    assert results[1]["ema"] is None and results[0]["ema"]["updates"] == single["ema"]["updates"] == 6
+    for name, tensor in single["ema"]["parameters"].items():
+        torch.testing.assert_close(results[0]["ema"]["parameters"][name], tensor, rtol=RTOL, atol=ATOL)
+    evals = train_records(tmp_path / "two", "eval")
+    assert [r["step"] for r in evals] == [3, 6] and all("valid_cross_entropy_ema" in r for r in evals)
+    saved = load_checkpoint(latest_checkpoint(tmp_path / "two" / "checkpoints"))["extra"]["weight_ema"]
+    assert all(torch.equal(tensor, results[0]["ema"]["parameters"][name])
+               for name, tensor in saved["parameters"].items())
+
+    # two processes to update 3, then one: the average of the straight single-process run
+    train_in_processes(make(tmp_path / "two-one", PER_PROCESS, max_steps=3), tmp_path / "r1")
+    resumed = _train(make(tmp_path / "two-one", 2 * PER_PROCESS), resume=True)
+    assert resumed["ema"]["updates"] == 6
+    for name, tensor in single["ema"]["parameters"].items():
+        torch.testing.assert_close(resumed["ema"]["parameters"][name], tensor, rtol=RTOL, atol=ATOL)
+    # one process to update 3, then two: every process accepts the checkpoint, process 0 loads the average
+    _train(make(tmp_path / "one-two", 2 * PER_PROCESS, max_steps=3))
+    one_then_two = train_in_processes(make(tmp_path / "one-two", PER_PROCESS), tmp_path / "r2", resume=True)
+    assert one_then_two[1]["ema"] is None and one_then_two[0]["ema"]["updates"] == 6
+    for name, tensor in single["ema"]["parameters"].items():
+        torch.testing.assert_close(one_then_two[0]["ema"]["parameters"][name], tensor, rtol=RTOL, atol=ATOL)
 
 
 def test_a_run_resumes_across_process_counts(dataset, tmp_path, capsys):

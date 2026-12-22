@@ -123,6 +123,11 @@ Notes:
   (`artifacts/tinystories/tokenizer.pt`). That is check 1.
 - `ncm-train evaluate --config <run config> [--step N]` scores one saved checkpoint of a run and adds
   the result to the run's `metrics.jsonl`.
+- `train.ema.enabled=true` (generator, off by default) keeps a running average of the weights: saved in
+  the checkpoints, scored beside the raw weights at every evaluation, and exported unless
+  `ncm-train export --weights raw`. See [docs/dev-notes.md](docs/dev-notes.md#generator-weight-ema-trainema).
+- `ncm-train check` also prints, per level, the entropy of the codes and of a code given its left
+  neighbour (biased low on few windows: compare compressors on the same windows).
 - `configs/smoke/*.yaml` use the real architecture and data, with 300 updates at a small batch. They
   run on a laptop (Apple MPS or CPU) in minutes.
 - Several GPUs of one machine:
@@ -206,6 +211,7 @@ config value marked `GUESS`. Some guesses are backed by evidence read from the r
 | How 128-token windows are cut | one window per story, from its start. Compressor: short stories padded, pad is not a loss target. Generator: short stories left out. | samples and weights of the released models |
 | Weight initialisation | as upstream's constructors leave it (torch defaults) | Upstream defines a 0.02 init but never calls it. The released compressor shows torch defaults. |
 | Weight decay groups | matrices and embeddings decayed, biases and norm gains not | The released compressor shows decay on its embeddings. |
+| Generator weight EMA | off; when on (`train.ema.enabled`), decay 0.999 | none: upstream labels its checkpoint "15k EMA" and states no decay |
 
 Our own choices:
 

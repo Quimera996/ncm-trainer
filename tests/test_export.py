@@ -50,9 +50,10 @@ def test_export_has_the_layout_of_the_official_checkpoint(exported):
     assert tokenizer["inference"]["config"]["vqvae"]["checkpoint_path"] == "tokenizer.pt"
     generator = torch.load(out / "generator.pt", weights_only=True)
     assert set(generator) == {"model", "inference"}
-    # the official layout plus one key of ours, which upstream ignores
-    assert set(generator["inference"]) == {"level0_unigram", "config", "tokenizer_fingerprint"}
+    # the official layout plus two keys of ours, which upstream ignores
+    assert set(generator["inference"]) == {"level0_unigram", "config", "tokenizer_fingerprint", "weights"}
     assert generator["inference"]["tokenizer_fingerprint"] == state_fingerprint(tokenizer["model"])
+    assert generator["inference"]["weights"] == "raw"  # a run without a weight EMA (tests/test_weight_ema.py)
     assert set(generator["inference"]["config"]) == {"model", "generation", "checkpoints"}
     unigram = generator["inference"]["level0_unigram"]
     assert unigram.shape == (CODEBOOK,) and unigram.dtype == torch.float32

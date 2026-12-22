@@ -1,7 +1,9 @@
 """Check a checkpoint directory in the upstream layout: the official one or one we exported.
 
 Tokenizer: exact-token reconstruction accuracy on validation windows (full hierarchy, and cumulative
-per level) and codebook utilization per level. Generator (when `generator.pt` is present): validation
+per level), codebook utilization per level, and per level the entropy of its codes and of a code given
+the code to its left (how predictable a level's codes are from their neighbours). Generator (when
+`generator.pt` is present): which weights the file says it holds (raw or EMA), and the validation
 cross-entropy per level and in total, with clean conditioning.
 """
 
@@ -17,7 +19,14 @@ from ncm_train.checkpoint import load_checkpoint
 from ncm_train.conditioning import require_supported
 from ncm_train.data import open_windows
 from ncm_train.evaluation import generator_metrics, stored_utilization, tokenizer_metrics
-from ncm_train.export import FINGERPRINT_KEY, GENERATOR_FILE, TOKENIZER_FILE
+from ncm_train.export import (
+    FINGERPRINT_KEY,
+    GENERATOR_FILE,
+    TOKENIZER_FILE,
+    WEIGHTS_EMA_KEY,
+    WEIGHTS_KEY,
+    ema_text,
+)
 from ncm_train.generator_trainer import load_frozen_tokenizer
 from ncm_train.runtime import pick_device, pick_precision
 from ncm_train.upstream import build_generator, level_lengths, use_upstream
@@ -80,7 +89,7 @@ def run_check(checkpoint_dir: str | Path, data_config, *, device: str = "auto", 
         "window_mode": f"{windows.spec.mode}/{windows.spec.short_stories}",
         "tokenizer": tokenizer_metrics(
             vqvae, windows.in_order(batch_size, max_windows),
-            ignore_token_id=int(pad) if ignore_pad and pad is not None else None),
+            ignore_token_id=int(pad) if ignore_pad and pad is not None else None, code_entropy=True),
         "tokenizer_training_utilization": stored_utilization(vqvae),
     }
     if model is not None:
@@ -94,11 +103,20 @@ def run_check(checkpoint_dir: str | Path, data_config, *, device: str = "auto", 
         unigram = inference.get("level0_unigram")
         if unigram is not None:
             result["generator"]["level0_unigram_support"] = int((unigram > 0).sum())
+        # which weights the file says it holds: raw, ema, or not recorded (the official file, older exports)
+        result["generator"]["weights"] = inference.get(WEIGHTS_KEY, "not recorded")
+        if inference.get(WEIGHTS_EMA_KEY):
+            result["generator"]["weights_ema"] = dict(inference[WEIGHTS_EMA_KEY])
     return result
 
 
 def _percent(values) -> str:
     return " ".join(f"{100 * v:6.2f}" for v in values)
+
+
+def _nats(values) -> str:
+    """One number per level; a level that has none (one code per window: no left neighbour) shows a dash."""
+    return " ".join("     -" if v is None else f"{v:6.3f}" for v in values)
 
 
 def format_report(result: dict) -> str:
@@ -118,6 +136,12 @@ def format_report(result: dict) -> str:
         f"  code perplexity / codebook size (%)       {_percent(tokenizer['perplexity_by_level'])}",
         f"    mean over levels                        {100 * tokenizer['perplexity_mean']:.2f} %",
     ]
+    if "code_entropy_given_left_by_level" in tokenizer:
+        lines += [
+            f"  code entropy (nats)                       {_nats(tokenizer['code_entropy_by_level'])}",
+            f"  code entropy given left neighbour (nats)  {_nats(tokenizer['code_entropy_given_left_by_level'])}",
+            "    (from pair counts on these windows: biased low on few windows, compare on the same windows only)",
+        ]
     stored = result.get("tokenizer_training_utilization")
     if stored:
         lines += [
@@ -127,11 +151,15 @@ def format_report(result: dict) -> str:
     generator = result.get("generator")
     if generator:
         by_level = " ".join(f"{v:6.3f}" for v in generator["cross_entropy_by_level"])
+        weights = str(generator.get("weights", "not recorded"))
+        if generator.get("weights_ema"):
+            weights += f" ({ema_text(generator['weights_ema'])})"
         lines += [
             "",
             f"GENERATOR ({generator['windows']} windows, {result['generator_window_mode']}; clean conditioning, "
             f"levels 2..K)",
             f"  trained on the tokenizer.pt next to it    {result['tokenizer_pairing']}",
+            f"  weights in generator.pt                   {weights}",
             f"  validation cross-entropy, all positions   {generator['cross_entropy']:.4f}",
             f"  cross-entropy by level                    {by_level}",
             f"  top-1 code accuracy by level (%)          {_percent(generator['accuracy_by_level'])}",

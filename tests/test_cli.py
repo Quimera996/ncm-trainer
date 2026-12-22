@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 from omegaconf import OmegaConf
@@ -24,7 +25,7 @@ def test_the_whole_path_from_the_command_line(dataset, tmp_path, capsys):
     main(["generator", "--config", generator_yaml, "train.max_steps=4"])
     main(["generator", "--config", generator_yaml, "--resume"])  # the config's 6 updates: 2 more
     main(["export", "--out", str(out), "--generator-run", str(tmp_path / "gen")])
-    capsys.readouterr()
+    assert "[export] generator weights: raw (the checkpoint holds no EMA)" in capsys.readouterr().out
 
     main(["check", "--checkpoint-dir", str(out), "--config", tokenizer_yaml, "--device", "cpu",
           "--max-windows", "40", "--generator-windows", "24", "--batch-size", "16",
@@ -32,8 +33,16 @@ def test_the_whole_path_from_the_command_line(dataset, tmp_path, capsys):
     report = capsys.readouterr().out
     assert "TOKENIZER (40 windows, story_start/skip; 640 text positions counted, 0 pad positions left out)" in report
     assert "GENERATOR (24 windows, story_start/skip" in report
+    assert "  accuracy, levels 1..k decoded (%)         " in report
+    assert "  code entropy (nats)                       " in report
+    assert "  code entropy given left neighbour (nats)       - " in report  # the first level has one code
+    assert "  weights in generator.pt                   raw\n" in report
     result = json.loads((tmp_path / "check.json").read_text())
     tokenizer, generator = result["tokenizer"], result["generator"]
+    assert generator["weights"] == "raw" and "weights_ema" not in generator
+    assert len(tokenizer["code_entropy_by_level"]) == len(LEVELS)
+    assert tokenizer["code_entropy_given_left_by_level"][0] is None
+    assert all(0.0 <= value <= math.log(CODEBOOK) for value in tokenizer["code_entropy_given_left_by_level"][1:])
     assert result["level_lengths"] == LEVELS
     assert 0.0 <= tokenizer["accuracy"] <= 1.0 and tokenizer["accuracy_by_level"][-1] == tokenizer["accuracy"]
     assert len(tokenizer["accuracy_by_level"]) == len(tokenizer["utilization_by_level"]) == len(LEVELS)
@@ -90,3 +99,44 @@ def test_check_uses_the_finalized_config_so_stage_defaults_apply(dataset, tmp_pa
     bad_yaml = write(OmegaConf.create(config), tmp_path / "bad.yaml")
     with pytest.raises(SystemExit, match="ncm-train check: eval.batch_size must be at least 1"):
         main(["check", "--checkpoint-dir", str(out), "--config", bad_yaml])
+
+
+def test_a_generator_with_a_weight_ema_from_the_command_line(dataset, trained_tokenizer, tmp_path, capsys):
+    """generator with train.ema.enabled=true -> resume -> evaluate -> export (EMA by default, raw on request)
+    -> check, each through `ncm-train`."""
+    import torch
+
+    run = tmp_path / "gen"
+    yaml = write(generator_config(dataset, run, trained_tokenizer["path"]), tmp_path / "generator.yaml")
+    main(["generator", "--config", yaml, "train.ema.enabled=true", "train.max_steps=3"])
+    assert "[generator] weight EMA: decay 0.999 with warm-up, 0 MB on cpu" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="ncm-train generator: the checkpoint holds a weight EMA"):
+        main(["generator", "--config", yaml, "--resume"])  # the override forgotten: refused, not dropped
+    main(["generator", "--config", yaml, "--resume", "train.ema.enabled=true"])
+    capsys.readouterr()
+    main(["evaluate", "--config", yaml])  # the config has the EMA off: evaluate follows the checkpoint
+    out = capsys.readouterr().out
+    assert "the checkpoint holds a weight EMA: scoring the raw and the averaged weights" in out
+    evaluated = json.loads(out.splitlines()[-1])
+    assert evaluated["step"] == 6 and evaluated["valid_cross_entropy_ema"] != evaluated["valid_cross_entropy"]
+    main(["evaluate", "--config", yaml, "--step", "3", "train.ema.enabled=true"])  # the same with it on
+    assert "valid_cross_entropy_ema" in json.loads(capsys.readouterr().out.splitlines()[-1])
+
+    for name, options in (("ema", []), ("raw", ["--weights", "raw"])):
+        main(["export", "--out", str(tmp_path / name), "--generator-run", str(run),
+              "--tokenizer", str(trained_tokenizer["path"]), *options])
+    out = capsys.readouterr().out
+    assert "[export] generator weights: ema (decay 0.999 with warm-up, 6 updates)" in out
+    assert "[export] generator weights: raw (--weights raw; the checkpoint also holds an EMA" in out
+    files = {name: torch.load(tmp_path / name / "generator.pt", weights_only=True) for name in ("ema", "raw")}
+    assert [files[name]["inference"]["weights"] for name in ("ema", "raw")] == ["ema", "raw"]
+    assert list(files["ema"]["model"]) == list(files["raw"]["model"])
+    main(["check", "--checkpoint-dir", str(tmp_path / "ema"), "--config", yaml, "--device", "cpu",
+          "--generator-windows", "32", "--out", str(tmp_path / "check.json")])
+    assert "  weights in generator.pt                   ema (decay 0.999 with warm-up, 6 updates)" in \
+        capsys.readouterr().out
+    checked = json.loads((tmp_path / "check.json").read_text())["generator"]
+    assert checked["weights"] == "ema" and checked["weights_ema"]["updates"] == 6
+    assert checked["cross_entropy"] == pytest.approx(evaluated["valid_cross_entropy_ema"], rel=1e-6)
+    with pytest.raises(SystemExit):  # argparse: not one of raw, ema
+        main(["export", "--out", str(tmp_path / "x"), "--generator-run", str(run), "--weights", "best"])

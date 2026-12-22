@@ -10,7 +10,8 @@ Run from the repo root, through the project's environment (the commands read the
     uv run --group cloud python cloud/modal_app.py logs --call-id fc-... [--follow]
     uv run --group cloud python cloud/modal_app.py cancel --call-id fc-...
     uv run --group cloud python cloud/modal_app.py evaluate --config ... --gpu H100 --max-hours 0.25 [--yes]
-    uv run --group cloud python cloud/modal_app.py export --out artifacts/x --generator-run runs/x
+    uv run --group cloud python cloud/modal_app.py export --out artifacts/x --generator-run runs/x \\
+        [--weights raw|ema]
     uv run --group cloud python cloud/modal_app.py check --checkpoint-dir artifacts/x \\
         --config configs/tinystories/generator.yaml --gpu T4 --max-hours 0.5 [--yes]
     uv run --group cloud python cloud/modal_app.py download --run runs/x --export artifacts/x
@@ -252,12 +253,12 @@ def _train(stage, config, overrides, machine, gpu, timeout_s, job_start, loaded,
 
 
 @app.function(timeout=900, volumes=VOLUMES, **JOB)
-def export_job(out: str, tokenizer_run: str, generator_run: str, overwrite_tokenizer: bool) -> int:
+def export_job(out: str, tokenizer_run: str, generator_run: str, overwrite_tokenizer: bool,
+               weights: str = "") -> int:
+    """`ncm-train export` on ncm-runs. `weights` (`raw` | `ema`; empty: ncm-train's default, the EMA when the
+    checkpoint holds one) is passed on as `--weights`."""
     _prepare()
-    command = [sys.executable, "-m", "ncm_train.cli", "export", "--out", out]
-    command += ["--tokenizer-run", tokenizer_run] if tokenizer_run else []
-    command += ["--generator-run", generator_run] if generator_run else []
-    command += ["--overwrite-tokenizer"] if overwrite_tokenizer else []
+    command = plan.export_command(sys.executable, out, tokenizer_run, generator_run, overwrite_tokenizer, weights)
     try:
         exit_code, _ = _run(command)
     finally:
@@ -616,7 +617,8 @@ def evaluate(config: str, gpu: str = "T4", max_hours: float = 0.0, yes: bool = F
         if training:
             print(f"A training job of the run is running: scoring the milestone checkpoint of update {chosen_step}.")
         est = plan.estimate_evaluation(gpu, loaded.stage, chosen_step, int(loaded.eval.max_windows),
-                                       max_hours if max_hours > 0 else plan.MAX_JOB_HOURS)
+                                       max_hours if max_hours > 0 else plan.MAX_JOB_HOURS,
+                                       weight_ema=plan.weight_ema_enabled(loaded))
         print("\n" + plan.format_evaluation_estimate(est, max_hours_given=max_hours > 0) + "\n")
         hours = plan.check_go(max_hours, yes)
     except plan.GuardError as error:
@@ -631,21 +633,26 @@ def evaluate(config: str, gpu: str = "T4", max_hours: float = 0.0, yes: bool = F
     print(f"When it has finished, the eval record is in ncm-runs:{run_dir}/{plan.EVAL_LOG}")
 
 
-def export(out: str, tokenizer_run: str = "", generator_run: str = "", overwrite_tokenizer: bool = False):
-    """`ncm-train export` on the volume: runs/... -> artifacts/... (CPU job)."""
+def export(out: str, tokenizer_run: str = "", generator_run: str = "", overwrite_tokenizer: bool = False,
+           weights: str = ""):
+    """`ncm-train export` on the volume: runs/... -> artifacts/... (CPU job). `--weights raw|ema` chooses the
+    weights of a generator run trained with train.ema.enabled (default: the EMA when the checkpoint holds
+    one); export twice, into two directories, to have both."""
     try:
         out = plan.volume_path(out, "artifacts", "--out")
         tokenizer_run = plan.volume_path(tokenizer_run, "runs", "--tokenizer-run") if tokenizer_run else ""
         generator_run = plan.volume_path(generator_run, "runs", "--generator-run") if generator_run else ""
         if not (tokenizer_run or generator_run):
             raise plan.GuardError("Give --tokenizer-run, --generator-run or both")
+        # the command the job will run: a wrong --weights is refused here, before anything is deployed or spawned
+        plan.export_command("python", out, tokenizer_run, generator_run, overwrite_tokenizer, weights)
     except plan.GuardError as error:
         _refuse(error)
     cpu_rate = plan.JOB_CPU_CORES * plan.CPU_USD_PER_CORE_HOUR + plan.JOB_MEMORY_GIB * plan.MEMORY_USD_PER_GIB_HOUR
     print(f"CPU job ({plan.JOB_CPU_CORES} cores, {plan.JOB_MEMORY_GIB} GiB), at most 15 minutes: "
           f"at most ${cpu_rate / 4:.2f}.")
-    plan.launch(ModalOps(), print, "export_job", [out, tokenizer_run, generator_run, overwrite_tokenizer], gpu=None,
-                timeout_s=None, max_hours=None, target=None, details={})
+    plan.launch(ModalOps(), print, "export_job", [out, tokenizer_run, generator_run, overwrite_tokenizer, weights],
+                gpu=None, timeout_s=None, max_hours=None, target=None, details={})
     print(f"When it has finished (status shows exit code 0), the export is in ncm-runs:{out}")
 
 
@@ -880,7 +887,7 @@ def _parser() -> argparse.ArgumentParser:
     command("evaluate", evaluate, config={"required": True}, gpu={"default": "T4"}, max_hours=number, yes=yes,
             step={"type": int, "default": -1}, overrides=text, machine=text)
     command("export", export, out={"required": True}, tokenizer_run=text, generator_run=text,
-            overwrite_tokenizer=yes)
+            overwrite_tokenizer=yes, weights={"default": "", "choices": ["raw", "ema"]})
     command("check", check, checkpoint_dir={"required": True}, config={"required": True}, gpu={"default": "T4"},
             max_hours=number, yes=yes, max_windows={"type": int, "default": 0},
             generator_windows={"type": int, "default": 2048}, batch_size={"type": int, "default": 16},

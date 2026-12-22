@@ -77,6 +77,11 @@ MAX_JOB_HOURS = 24.0           # Modal's maximum timeout for one function call
 CHECKPOINT_EVERY_MINUTES = 5
 SAVE_SECONDS = 7.0             # one checkpoint save plus the commit of ncm-runs (the upper measured value)
 CHECKPOINT_GB = {"generator": 1.07, "tokenizer": 0.36}  # one checkpoint of the TinyStories configs (measured)
+# A generator run with a weight EMA (`train.ema.enabled`) also stores the averaged parameters: 1,420 MB against
+# 1,065 MB (measured on a Mac, 2026-12-16). Its save is assumed to take longer in proportion to the file
+# (SAVE_SECONDS x 1.42 / 1.07 = 9.3 s): not measured on Modal. Its evaluation scores both weights: two passes.
+CHECKPOINT_GB_WITH_EMA = {"generator": 1.42}
+EMA_EVALUATION_PASSES = 2
 STORAGE_USD_PER_GIB_MONTH = 0.09  # ncm-runs, estimate, check modal.com/pricing
 START_ALLOWANCE_MINUTES = 5.0  # container start, data, model build, first-level unigram, compile
 EVAL_SPEEDUP = 3.0             # evaluation runs forward only: assumed this much faster than training
@@ -85,6 +90,30 @@ ALL_VALIDATION_WINDOWS = 30000  # assumed when eval.max_windows is 0 (TinyStorie
 
 class GuardError(Exception):
     """The cost guard refuses to start a job."""
+
+
+def weight_ema_enabled(loaded: Any) -> bool:
+    """Whether a loaded config trains with a weight EMA (`train.ema.enabled`; a config without the block: no)."""
+    train = loaded.get("train") if hasattr(loaded, "get") else None
+    ema = train.get("ema") if train is not None and hasattr(train, "get") else None
+    return bool(ema.get("enabled", False)) if ema is not None and hasattr(ema, "get") else False
+
+
+def checkpoint_gb(stage: str, weight_ema: bool = False) -> float:
+    """Size of one checkpoint of `stage` on ncm-runs, about; larger for a generator with a weight EMA."""
+    plain = CHECKPOINT_GB.get(stage, 1.0)
+    return CHECKPOINT_GB_WITH_EMA.get(stage, plain) if weight_ema else plain
+
+
+def save_seconds(stage: str, weight_ema: bool = False) -> float:
+    """One checkpoint save plus the volume commit: SAVE_SECONDS, scaled with the file for a run with a weight
+    EMA (the scaling is an assumption, see CHECKPOINT_GB_WITH_EMA)."""
+    return SAVE_SECONDS * checkpoint_gb(stage, weight_ema) / CHECKPOINT_GB.get(stage, 1.0)
+
+
+def evaluation_passes(weight_ema: bool) -> int:
+    """Passes over the validation windows of one evaluation: one, or with a weight EMA one per kind of weights."""
+    return EMA_EVALUATION_PASSES if weight_ema else 1
 
 
 def hourly_rate(gpu: str) -> float:
@@ -177,11 +206,16 @@ class Estimate:
     milestones: int = 0         # milestone checkpoints (multiples of every_steps) the remaining updates write
     milestone_every: int = 0
     checkpoint_keep: int = 0    # the other checkpoints that stay (checkpoint.keep)
+    weight_ema: bool = False    # train.ema.enabled: larger checkpoints, slower saves, two passes per evaluation
 
     @property
     def storage_gb(self) -> float:
         """What the run's checkpoints written from here take on ncm-runs at the end, about."""
-        return (self.milestones + self.checkpoint_keep) * CHECKPOINT_GB.get(self.stage, 1.0)
+        return (self.milestones + self.checkpoint_keep) * checkpoint_gb(self.stage, self.weight_ema)
+
+    @property
+    def save_seconds(self) -> float:
+        return save_seconds(self.stage, self.weight_ema)
 
     @property
     def remaining(self) -> int:
@@ -207,10 +241,14 @@ def checkpoint_saves(train_s: float, checkpoint_minutes: float, jobs: int = 1) -
 
 def estimate(gpu: str, stage: str, start_step: int, max_steps: int, global_batch_size: int, max_hours: float,
              eval_every: int = 0, eval_windows: int = 0, checkpoint_minutes: float = 0.0, milestone_every: int = 0,
-             checkpoint_keep: int = 0) -> Estimate:
+             checkpoint_keep: int = 0, weight_ema: bool = False) -> Estimate:
     """Expected duration and cost of training `stage` from `start_step` to `max_steps` on `gpu`, with the
     evaluations of `eval_every` (Modal training jobs pass 0: they do not evaluate) and a checkpoint save
-    of SAVE_SECONDS every `checkpoint_minutes` (Modal training jobs pass CHECKPOINT_EVERY_MINUTES)."""
+    of SAVE_SECONDS every `checkpoint_minutes` (Modal training jobs pass CHECKPOINT_EVERY_MINUTES).
+    `weight_ema` (the config's `train.ema.enabled`): the checkpoints hold the average as well, so they are
+    larger (`checkpoint_gb`) and a save is assumed to take longer in proportion (`save_seconds`), and every
+    evaluation scores both weights (two passes). The EMA update itself is not counted: its time on a GPU is
+    not measured (about 10 ms per update on a Mac CPU)."""
     speed = SPEEDS.get((gpu, stage))
     if speed is None:
         raise GuardError(f"No speed known for {stage} on {gpu}")
@@ -221,22 +259,24 @@ def estimate(gpu: str, stage: str, start_step: int, max_steps: int, global_batch
         evaluations += max_steps // eval_every - start_step // eval_every
         evaluations += 0 if max_steps % eval_every == 0 else 1  # the run also evaluates at its last update
     windows = eval_windows if eval_windows > 0 else ALL_VALIDATION_WINDOWS
-    timed_s = checkpoint_saves(train_s, checkpoint_minutes, jobs=0) * SAVE_SECONDS
-    work_hours = (train_s + timed_s + evaluations * windows / (EVAL_SPEEDUP * speed.windows_per_s)) / 3600.0
+    one_save_s = save_seconds(stage, weight_ema)
+    timed_s = checkpoint_saves(train_s, checkpoint_minutes, jobs=0) * one_save_s
+    evaluation_s = evaluations * evaluation_passes(weight_ema) * windows / (EVAL_SPEEDUP * speed.windows_per_s)
+    work_hours = (train_s + timed_s + evaluation_s) / 3600.0
     timeout_s = timeout_seconds(max_hours)
     update_s = global_batch_size / speed.windows_per_s
     # work one job gets done: its timeout less the margin and its own start-up (the deadline is wall clock)
     usable_hours = max(1.0 / 60.0, (timeout_s / 60.0 - margin_minutes(timeout_s, update_s)
                                     - START_ALLOWANCE_MINUTES) / 60.0)
     jobs = max(1, math.ceil(work_hours / usable_hours))
-    save_s = checkpoint_saves(train_s, checkpoint_minutes, jobs) * SAVE_SECONDS  # and one final save per job
+    save_s = checkpoint_saves(train_s, checkpoint_minutes, jobs) * one_save_s  # and one final save per job
     work_hours += (save_s - timed_s) / 3600.0
     start_hours = START_ALLOWANCE_MINUTES / 60.0
     return Estimate(gpu, stage, start_step, max_steps, global_batch_size, speed, hourly_rate(gpu), max_hours,
                     work_hours + jobs * start_hours, min(work_hours + start_hours, max_hours), jobs,
                     save_s / 3600.0, checkpoint_minutes,
                     max_steps // milestone_every - start_step // milestone_every if milestone_every > 0 else 0,
-                    milestone_every, checkpoint_keep)
+                    milestone_every, checkpoint_keep, weight_ema)
 
 
 def format_estimate(est: Estimate, batch_size: int | None = None, compile_on: bool | None = None,
@@ -266,7 +306,7 @@ def format_estimate(est: Estimate, batch_size: int | None = None, compile_on: bo
     ]
     if est.checkpoint_minutes > 0:
         lines.insert(-2, f"Checkpoints:       every {est.checkpoint_minutes:g} min (and the config's every_steps), "
-                         f"~{SAVE_SECONDS:g} s each with the volume commit: {est.save_hours * 60:.1f} min "
+                         f"~{est.save_seconds:.3g} s each with the volume commit: {est.save_hours * 60:.1f} min "
                          f"included above; a cancel or a crash loses at most {est.checkpoint_minutes:g} min")
     if est.milestone_every > 0:
         gb = est.storage_gb
@@ -274,6 +314,10 @@ def format_estimate(est: Estimate, batch_size: int | None = None, compile_on: bo
                          f"{est.milestone_every} updates, all kept) plus the newest {est.checkpoint_keep} other(s): "
                          f"about {gb:.1f} GB on ncm-runs, about ${gb / 1.0737 * STORAGE_USD_PER_GIB_MONTH:.2f} a "
                          f"month until removed")
+    if est.weight_ema:
+        lines.insert(-2, f"Weight EMA:        train.ema.enabled: {checkpoint_gb(est.stage, True):.2f} GB per "
+                         f"checkpoint instead of {checkpoint_gb(est.stage):.2f} (counted above; the longer save "
+                         f"is assumed from the size, not measured); the EMA update is not counted")
     if est.jobs > 1:
         lines.append(f"NOTE: the remaining updates need about {est.jobs} jobs of {est.max_hours:g} h. This job "
                      f"stops on time with a checkpoint; `status` then prints the command that continues it.")
@@ -409,6 +453,28 @@ def evaluate_command(python: str, config: str, overrides: list[str], machine: st
     return command + list(overrides)
 
 
+EXPORT_WEIGHTS = ("", "raw", "ema")  # --weights of the export command; "" leaves the choice to ncm-train export
+
+
+def export_command(python: str, out: str, tokenizer_run: str = "", generator_run: str = "",
+                   overwrite_tokenizer: bool = False, weights: str = "") -> list[str]:
+    """The `ncm-train export` command an export job runs. `weights` (`raw` or `ema`) is passed on as
+    `--weights`: which weights of a generator run trained with `train.ema.enabled` to export; without it
+    `ncm-train export` takes the EMA when the checkpoint holds one, else the raw weights. Refused here,
+    before a job is started, when it is neither or comes without a generator run."""
+    weights = weights or ""
+    if weights not in EXPORT_WEIGHTS:
+        raise GuardError(f"--weights must be raw or ema, got {weights!r}")
+    if weights and not generator_run:
+        raise GuardError("--weights chooses the weights of a generator run: give it with --generator-run")
+    command = [python, "-m", "ncm_train.cli", "export", "--out", out]
+    command += ["--tokenizer-run", tokenizer_run] if tokenizer_run else []
+    command += ["--generator-run", generator_run] if generator_run else []
+    command += ["--weights", weights] if weights else []
+    command += ["--overwrite-tokenizer"] if overwrite_tokenizer else []
+    return command
+
+
 def checkpoint_steps(file_names: list[str]) -> list[int]:
     """The update numbers of the checkpoint files among `file_names`, oldest first."""
     return sorted(int(m.group(1)) for name in file_names if (m := _CHECKPOINT.match(posixpath.basename(name))))
@@ -477,6 +543,7 @@ class EvalEstimate:
     rate: float
     max_hours: float
     hours: float  # start-up plus the evaluation
+    passes: int = 1  # passes over the windows: 2 when the run has a weight EMA (raw and averaged weights)
 
     @property
     def expected_cost(self) -> float:
@@ -487,24 +554,29 @@ class EvalEstimate:
         return self.max_hours * self.rate
 
 
-def estimate_evaluation(gpu: str, stage: str, step: int, eval_windows: int, max_hours: float) -> EvalEstimate:
+def estimate_evaluation(gpu: str, stage: str, step: int, eval_windows: int, max_hours: float,
+                        weight_ema: bool = False) -> EvalEstimate:
     """Expected duration and cost of one evaluation job: start-up plus `eval_windows` (0 = all) at the
-    measured training speed times EVAL_SPEEDUP (forward only)."""
+    measured training speed times EVAL_SPEEDUP (forward only). With `weight_ema` (the config's
+    `train.ema.enabled`) the windows are scored twice: the raw and the averaged weights."""
     speed = SPEEDS.get((gpu, stage))
     if speed is None:
         raise GuardError(f"No speed known for {stage} on {gpu}")
     windows = eval_windows if eval_windows > 0 else ALL_VALIDATION_WINDOWS
-    hours = windows / (EVAL_SPEEDUP * speed.windows_per_s) / 3600.0 + START_ALLOWANCE_MINUTES / 60.0
-    return EvalEstimate(gpu, stage, step, windows, speed, hourly_rate(gpu), max_hours, hours)
+    passes = evaluation_passes(weight_ema)
+    hours = passes * windows / (EVAL_SPEEDUP * speed.windows_per_s) / 3600.0 + START_ALLOWANCE_MINUTES / 60.0
+    return EvalEstimate(gpu, stage, step, windows, speed, hourly_rate(gpu), max_hours, hours, passes)
 
 
 def format_evaluation_estimate(est: EvalEstimate, max_hours_given: bool = True) -> str:
     """What the guard prints before an evaluation job starts."""
     source = f"measured: {est.speed.measured}" if est.speed.measured else "GUESS, not measured on this GPU"
     assumed = " (eval.max_windows 0 = all: assumed)" if est.windows == ALL_VALIDATION_WINDOWS else ""
-    return "\n".join([
+    twice = (f", {est.passes} passes (train.ema.enabled: the raw and the averaged weights; a checkpoint "
+             f"without an EMA takes one)") if est.passes > 1 else ""
+    lines = [
         f"GPU:               {est.gpu}",
-        f"Evaluation:        {est.stage}, checkpoint of update {est.step}, {est.windows:,} windows{assumed}",
+        f"Evaluation:        {est.stage}, checkpoint of update {est.step}, {est.windows:,} windows{assumed}{twice}",
         f"Speed assumed:     {EVAL_SPEEDUP:g} x the training speed of {est.speed.windows_per_s:,.0f} windows/s "
         f"({source})",
         f"Rate assumed:      ${est.rate:.2f}/h (estimates, check modal.com/pricing)",
@@ -512,7 +584,15 @@ def format_evaluation_estimate(est: EvalEstimate, max_hours_given: bool = True) 
         f"${est.expected_cost:.2f}",
         f"Maximum:           {est.max_hours:g} h (Modal timeout), ${est.max_cost:.2f}" if max_hours_given else
         f"Maximum:           not set: --max-hours is missing (24 h would cost up to ${est.max_cost:.2f})",
-    ])
+    ]
+    if est.passes == 1 and est.stage in CHECKPOINT_GB_WITH_EMA:
+        # priced as one pass (the config has train.ema.enabled off), but the job follows the checkpoint
+        start_hours = START_ALLOWANCE_MINUTES / 60.0
+        both = start_hours + EMA_EVALUATION_PASSES * (est.hours - start_hours)
+        cost = min(both, est.max_hours) * est.rate
+        lines.insert(-1, f"With a weight EMA: a checkpoint that holds one is scored twice (raw and EMA weights), "
+                         f"whatever the config says: expected {both:.2f} h, ${cost:.2f}; set --max-hours for that")
+    return "\n".join(lines)
 
 
 def check_user_deadline(user_deadline: float | None, now_unix: float, timeout_s: float, update_s: float) -> None:
@@ -1167,7 +1247,7 @@ def start_training(ops: LaunchOps, say: Callable[[str], None], *, stage: str, co
     est = estimate(gpu, stage, start_step, max_steps, global_batch,
                    max_hours if max_hours > 0 else MAX_JOB_HOURS, eval_every=0,  # Modal training jobs do not evaluate
                    checkpoint_minutes=CHECKPOINT_EVERY_MINUTES, milestone_every=int(loaded.checkpoint.every_steps),
-                   checkpoint_keep=int(loaded.checkpoint.keep))
+                   checkpoint_keep=int(loaded.checkpoint.keep), weight_ema=weight_ema_enabled(loaded))
     say("\n" + format_estimate(est, int(loaded.train.batch_size), bool(loaded.train.compile),
                                max_hours_given=max_hours > 0))
     say("Evaluations:       none during training (eval.every_steps=0); score checkpoints with the evaluate "

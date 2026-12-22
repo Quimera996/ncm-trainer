@@ -48,8 +48,9 @@ def test_check_script_reproduces_the_official_quality(official_dir, official_val
 
 def test_our_export_of_the_official_weights_equals_the_official_files(official_dir, tmp_path):
     """Feed the official weights through our export: the files must come out with the same structure,
-    the same tensors and, where the official files state them, the same config values. The one
-    difference is the tokenizer fingerprint we add to generator.pt's `inference` block."""
+    the same tensors and, where the official files state them, the same config values. The
+    differences are the two keys we add to generator.pt's `inference` block: the tokenizer fingerprint
+    and `weights` (`raw` here: the checkpoint given to the export holds no weight EMA of ours)."""
     tokenizer = load_checkpoint(official_dir / "tokenizer.pt")
     generator = load_checkpoint(official_dir / "generator.pt")
     tokenizer_config = tokenizer["inference"]["config"]
@@ -78,7 +79,7 @@ def test_our_export_of_the_official_weights_equals_the_official_files(official_d
 
     for name, official in (("tokenizer.pt", tokenizer), ("generator.pt", generator)):
         ours = load_checkpoint(out / name)
-        added = {"tokenizer_fingerprint"} if name == "generator.pt" else set()
+        added = {"tokenizer_fingerprint", "weights"} if name == "generator.pt" else set()
         assert list(ours) == list(official) and set(ours["inference"]) == set(official["inference"]) | added
         assert ours["inference"]["config"] == official["inference"]["config"]
         assert list(ours["model"]) == list(official["model"])
@@ -86,7 +87,7 @@ def test_our_export_of_the_official_weights_equals_the_official_files(official_d
             assert ours["model"][key].dtype == tensor.dtype and torch.equal(ours["model"][key], tensor), key
     ours = load_checkpoint(out / "generator.pt")["inference"]
     assert torch.equal(ours["level0_unigram"], generator["inference"]["level0_unigram"])
-    assert ours["tokenizer_fingerprint"] == fingerprint
+    assert ours["tokenizer_fingerprint"] == fingerprint and ours["weights"] == "raw"
     ours, theirs = OmegaConf.load(out / "config.yaml"), OmegaConf.load(official_dir / "config.yaml")
     for block in ("task", "checkpoints", "data", "model", "tokenizer", "generation"):
         assert ours[block] == theirs[block], block

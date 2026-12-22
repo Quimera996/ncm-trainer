@@ -87,6 +87,14 @@ uv run ncm-train export --out artifacts/tinystories-ours --generator-run runs/ti
 # (--eval-log evals.jsonl: to that file instead)
 uv run ncm-train evaluate --config configs/tinystories/generator.yaml --step 20000
 
+# a generator with a weight EMA, in a run directory of its own (the EMA is off in the configs; a --resume of
+# this run takes the same two overrides). Its export holds the EMA unless --weights raw: one directory each
+uv run ncm-train generator --config configs/tinystories/generator.yaml train.ema.enabled=true \
+  run_dir=runs/tinystories/generator_ema
+uv run ncm-train export --out artifacts/tinystories-ours-ema --generator-run runs/tinystories/generator_ema
+uv run ncm-train export --out artifacts/tinystories-ours-raw --generator-run runs/tinystories/generator_ema \
+  --weights raw
+
 # 3. check a checkpoint directory: the official one or ours
 uv run ncm-train check --checkpoint-dir artifacts/tinystories-ours --config configs/tinystories/tokenizer.yaml
 
@@ -116,9 +124,11 @@ generator on the released tokenizer.
 
 **Export.** The export directory has the layout of the official checkpoint (`tokenizer.pt`,
 `generator.pt`, `config.yaml`, the BPE pickles), with the same dict structure inside the `.pt` files
-and one added key: `generator.pt`'s `inference` block also holds `tokenizer_fingerprint`, a hash of
-the weights of the tokenizer the generator was trained on. Upstream ignores it. `check` refuses a
-directory whose two files do not belong together (for the official checkpoint, which has no
+and two added keys in `generator.pt`'s `inference` block, both ignored by upstream:
+`tokenizer_fingerprint`, a hash of the weights of the tokenizer the generator was trained on, and
+`weights`, which says which weights the file holds (`raw` or `ema`, see "Generator weight EMA";
+`check` prints it, and "not recorded" for a file without the key, such as the official one). `check`
+refuses a directory whose two files do not belong together (for the official checkpoint, which has no
 fingerprint, it reports "not recorded"). `export` does not write a `tokenizer.pt` next to a
 `generator.pt` that was trained on other weights (unless the matching generator run is exported in the
 same command), and never replaces a `tokenizer.pt` that holds other weights, because a generator run
@@ -149,6 +159,47 @@ it only fits models of that architecture. For any other architecture use the `ge
 into the export: `uv run python generate.py --config <export>/generation.yaml`. That file names the
 export directory by its absolute path: after copying or moving an export, also pass
 `--checkpoint-dir <new place>` to `generate.py`, or it loads from the old place.
+
+**Check.** `ncm-train check` prints, for the tokenizer: reconstruction accuracy and token cross-entropy
+of the full hierarchy, accuracy with levels 1..k decoded, codebook utilization and code perplexity per
+level, and two rows in nats that say how predictable a level's codes are (added 2026-12-16):
+
+- `code entropy (nats)`: the entropy of each level's code distribution on the checked windows (the
+  perplexity row is `exp` of it over the codebook size).
+- `code entropy given left neighbour (nats)`: the entropy of a code given the code to its left at the
+  same level, H(pairs) - H(left codes), from the counts of (left code, code) pairs on the checked
+  windows. Pairs stay inside a window; a level of one code per window has no pair and shows `-`
+  (`null` in the JSON). The row was added because the generator's difficulty appeared to track how
+  predictable a compressor's codes are from their neighbours; no comparison of compressors with this
+  row is recorded here yet.
+
+The second number is **biased low on few windows**. A level with 4,096 codes has 16.8 million possible
+pairs, and an entropy estimated from counts cannot exceed the logarithm of the number of pairs counted
+(at 2,048 windows a level of 8 codes has 14,336 pairs: at most 9.57 nats for H(pairs), whatever the
+codes do). So the estimate grows with the number of windows, like the codebook utilization does. Use it
+to compare compressors measured on the same windows, not as the entropy of the code source. The official
+compressor, first N windows of the tokenizer's validation set (short stories padded), CPU, FP32
+(`--max-windows N`), levels 1 to 12 of lengths 1, 8, 16, 24, 32, 40, 52, 64, 76, 92, 108, 128:
+
+| Row | Windows | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| code entropy | 256 | 5.385 | 7.051 | 7.352 | 7.285 | 7.311 | 7.186 | 7.374 | 7.187 | 7.290 | 7.380 | 7.499 | 6.857 |
+| code entropy | 2,048 | 6.959 | 7.849 | 7.808 | 7.626 | 7.548 | 7.384 | 7.528 | 7.334 | 7.423 | 7.503 | 7.608 | 6.950 |
+| given left neighbour | 256 | - | 0.551 | 0.902 | 1.323 | 1.541 | 1.825 | 1.815 | 2.107 | 2.231 | 2.352 | 2.367 | 2.156 |
+| given left neighbour | 2,048 | - | 1.765 | 2.409 | 2.922 | 3.181 | 3.387 | 3.299 | 3.423 | 3.645 | 3.770 | 3.784 | 2.837 |
+
+Eight times the windows raise the second row by 0.7 to 1.6 nats: at these counts much of the number is
+the bias, not the compressor. For scale: independent uniform codes (true value log 4,096 = 8.32) at a level
+of 128 codes give an estimate of 6.61 even on 27,631 windows (3.5 million pairs). The 2,048-window check
+took 153 s and 2.5 GB of memory on the CPU, with a 16-window generator pass; the pair counts add no
+measurable time (256 windows: 16.7 to 18.8 s with and without them; counting 3.5 million pairs takes
+0.13 s).
+
+Both rows are in the JSON report (`--out`): `tokenizer.code_entropy_by_level` and
+`tokenizer.code_entropy_given_left_by_level`. The pair counts are kept sparse (only pairs that occur),
+so memory follows the number of distinct pairs seen. For the generator the report names the weights
+the file holds (`weights in generator.pt`: `raw`, `ema` with its decay and number of updates, or
+`not recorded`).
 
 **Checkpoints and resume.** A run writes `runs/<name>/checkpoints/step_XXXXXXXX.pt` every
 `checkpoint.every_steps` updates and at least every `checkpoint.every_minutes`, atomically (temporary
@@ -744,6 +795,128 @@ kaggle kernels output <your-kaggle-user>/ncm-benchmark -p /tmp/ncm-benchmark-out
 cloud` into `ncm-trainer.tgz` and `vendor/ncm` (with its `.git`, so runs record the upstream commit) into
 `ncm-upstream.tgz`, because a new dataset version replaces all of the dataset's files.
 
+## Generator weight EMA (`train.ema`)
+
+Added 2026-12-16. Upstream labels its released TinyStories generator "15k EMA" (README results table); our
+runs so far exported the weights as the optimizer left them. `train.ema.enabled=true` keeps a running
+average of the generator's weights beside the trained ones, so one run gives both and they can be compared.
+It is off in every config, and with it off nothing changes (checked below). Code:
+`src/ncm_train/weight_ema.py`.
+
+```yaml
+train:
+  ema:
+    enabled: false
+    decay: 0.999      # GUESS 7
+    warmup: true      # decay min(decay, (1 + n) / (10 + n)) at EMA update n; false = constant decay
+    device: cpu       # cpu | model
+```
+
+**What is averaged.** The trainable floating-point parameters (all 195 parameter tensors of the
+TinyStories generator, 88,605,707 values). Buffers (the attention mask, the RoPE tables, the head tables
+copied from the codebooks) are not averaged: the export and the evaluation of the averaged weights use the
+model's own buffers.
+
+**When.** Once per update, after the optimizer step: `average += (1 - d) * (weights - average)`. Not per
+micro-batch, so `train.batch_size`, the accumulation and the number of processes do not change it. With
+several processes (torchrun) process 0 alone keeps the average; the weights are the same in all of them
+after every update. An update whose optimizer step the FP16 gradient scaler skipped still counts as an EMA
+update (the weights did not move, the average moves a little further towards them).
+
+**Decay: 0.999, a guess.** Neither the paper nor upstream states one. Searched: the upstream checkout at the
+pinned commit has no weight-EMA code and no decay for one (its only EMA is the quantizer's codebook EMA,
+`decay: 0.95`); the released `generator.pt` holds `model` and `inference` (`level0_unigram`, `config`) and
+nothing about an average. 0.999 averages over about the last 1,000 updates, a tenth of the short recipe.
+
+**Warm-up (our choice, on by default).** The average starts as a copy of the initial weights. With a
+constant 0.999 their share after n updates is 0.999^n: 74 % at 300, 37 % at 1,000, 13.5 % at 2,000, 5 % at
+3,000, 0.7 % at 5,000. So the averaged weights would be scored as partly random at the first evaluations of
+a 10,000-update run, and a smoke run of 300 updates would get nothing useful. With `warmup: true` update n
+uses `min(decay, (1 + n) / (10 + n))`: the average follows about the last n / 9 updates, the initial
+weights are below 1e-6 after 20 updates, and from update 8,990 on the decay is the constant 0.999. At the
+end of a 10,000-update run both forms are averages over roughly the last 1,000 updates, with differently
+shaped weights on the older ones; which is closer to what upstream did is not known. `warmup: false` gives
+the constant form.
+
+**Where (`device`).** `cpu` (default): the average lives in host memory, 354 MB for the TinyStories
+generator, and takes no GPU memory; every update copies each parameter to the host and blends it in there,
+one parameter at a time (the largest is 9.4 MB). `model`: the average lives on the model's device, 354 MB
+more there, so not for a 12 GB card that is already full; no host copy per update.
+
+**Checkpoints and resume.** With the EMA on, a checkpoint's `extra` holds `weight_ema` (the averaged
+parameters and the number of EMA updates): the TinyStories generator's checkpoint grows from 1,065 MB to
+1,420 MB. A resumed run restores it and ends with the same average as an uninterrupted run, bit for bit
+(tested on CPU). A run has an EMA from its first update or never: resuming with `train.ema.enabled=true`
+from a checkpoint without an EMA is refused (an EMA started mid-run would start from that checkpoint's
+weights, not average the run), and so is resuming with it `false` from a checkpoint that holds one
+(continuing would drop it; this catches a forgotten `train.ema.enabled=true` on the command line of a
+resume). `ncm-train evaluate` does not train, so it follows the checkpoint instead: it scores both weights
+when the checkpoint holds an EMA and the raw weights alone when it holds none, whatever `train.ema.enabled`
+says, and prints a line when the config says otherwise. `decay`, `warmup` and `device` may change on resume;
+the config decides and the resume prints the change.
+
+**Evaluation.** With the EMA on, each `eval` record also has `valid_cross_entropy_ema` and
+`valid_cross_entropy_ema_by_level`: the averaged weights on the same validation windows; the raw-weight keys
+are unchanged. It is a second pass, so an evaluation takes twice as long. For that pass the averaged values
+are copied into the model's parameters in place and the model's own weights are copied back afterwards
+(also when the pass fails); meanwhile they wait in host memory (354 MB), nothing extra on the GPU. The
+parameters stay the same objects, and no random number, optimizer state or other training state is touched:
+a run that evaluates every update and one that never does end with the same weights, optimizer state and
+average, bit for bit (tested).
+
+**Export.** `ncm-train export --weights raw|ema`. Without the option: `ema` when the checkpoint holds one,
+else `raw`. The choice is printed (`[export] generator weights: ema (decay 0.999 with warm-up, 10000
+updates)`) and written into `generator.pt` as `inference.weights` (with `ema` also `inference.weights_ema`:
+decay, warm-up, updates). `--weights ema` on a checkpoint without an EMA is refused before anything is
+written. The `model` state dict has the same keys either way (the averaged parameters in place of the
+trained ones, buffers as they are), so upstream's `generate.py` and `evaluate.py` load it as before; a test
+loads an EMA export through upstream's own loader with `strict=True`. To compare both weights of one run,
+export twice into two directories (the commands are under "Commands").
+
+**On Modal.** `cloud/modal_app.py export` takes `--weights raw|ema` and passes it to `ncm-train export` (a
+wrong value, or `--weights` without `--generator-run`, is refused before anything is deployed or spawned).
+The estimates read `train.ema.enabled` from the loaded config, so pass it in `--overrides` as for training:
+`train` then counts 1.42 GB per generator checkpoint instead of 1.07 (the measured 1,420 MB against 1,065 MB)
+and 9.3 s per save instead of 7 (scaled with the file size: an assumption, not measured on Modal), and
+`evaluate` prices two passes over the validation windows. The job itself follows the checkpoint, as
+`ncm-train evaluate` does. The time of the EMA update is not in the estimate (not measured on a GPU). None of
+this has run on Modal.
+
+**What stays the same with it off.** Checked against commit bd393bc with the tiny models on CPU (tokenizer;
+generator with and without `train.level_attention` and the chunked loss; 8 updates, a resume, 2 more;
+evaluation every 2): every checkpoint's weights, optimizer state and first-level unigram, every logged loss
+and evaluation, the exported `tokenizer.pt` (byte for byte), `config.yaml` (byte for byte) and the exported
+generator's `model` and `level0_unigram` are identical. A baseline checkpoint resumed by both versions ends
+identical too. What differs: a generator checkpoint's stored config has the `train.ema` block, and every
+exported `generator.pt` has the `inference.weights` key (`raw`). The same comparison with the EMA **on**
+shows that the trained weights, losses and raw-weight evaluations are also identical then: the EMA only
+reads the weights.
+
+**Measured (2026-12-16, Apple M5 CPU, FP32, torch's default 4 threads; no GPU).** TinyStories generator,
+88.6M parameters, `configs/smoke/generator.yaml` with `device=cpu train.batch_size=1
+train.global_batch_size=2`:
+
+| | EMA off | EMA on (`device: cpu`) |
+| --- | --- | --- |
+| EMA update, per optimizer update | - | 10.3 ms median, 13.3 ms max (6 updates); 10.5 ms median over 20 updates in isolation, 11.4 ms with one thread |
+| Host memory held by the average | - | 354 MB (88.6M x 4 bytes) |
+| Peak resident memory of the run | 3,846 MiB | 4,121 MiB |
+| Checkpoint file | 1,065 MB | 1,420 MB |
+| Swap for the EMA evaluation (in and out) | - | 22 ms, plus 354 MB of host memory while it lasts |
+| Evaluation of 2 windows | 0.29 s | 0.65 to 0.77 s (two passes) |
+| Raw-weight validation cross-entropy at updates 3 and 6 | 7.3671, 7.3437 | 7.3671, 7.3437 |
+
+Against the 4070's update of about 10 s (1,024 windows at 107 windows/s) 10 ms is 0.1 %.
+
+**Not measured: the copy off a GPU.** On CUDA with `device: cpu` every update also copies the 354 MB of
+parameters from the GPU to host memory (pageable, one parameter at a time), and the host CPU there is not
+this one. Expected a few tenths of a second per update at most, not verified: no GPU was used for this
+step. `ncm-train benchmark` times the EMA update as its own part (`weight ema`, synchronised), so
+`--variant "ema: train.ema.enabled=true"` beside a plain variant measures it on the card, with the peak
+memory of both. GPU memory with `device: cpu` should be unchanged (the average, the copies and the
+evaluation's backup are all host tensors); that too is to be confirmed by that benchmark. The average is
+kept in FP32 like the parameters, under BF16 or FP16 autocast as well.
+
 ## Memory
 
 `train.batch_size` is the physical batch (of one process); `global_batch_size / batch_size` micro-batches
@@ -759,6 +932,9 @@ are accumulated per update (`global_batch_size / (batch_size x N)` with N proces
 - Evaluation and `check` use `eval.batch_size` / `--batch-size` (default 16, about 3 to 4 GB on MPS
   with the TinyStories generator). Encoding with the frozen tokenizer is always done in chunks that
   keep one distance matrix under 128 MB.
+- Generator weight EMA (`train.ema`, off by default): with `device: cpu` 354 MB of host memory for the
+  TinyStories generator and none on the GPU, 354 MB more of host memory during the EMA's evaluation pass,
+  and 354 MB more per checkpoint file. With `device: model` the 354 MB are on the model's device instead.
 
 ## What was guessed
 
@@ -775,6 +951,7 @@ The paper does not state these. Each is a commented config value.
 | 4 | How 128-token windows are cut | one window per story from its start; tokenizer: short stories padded, pad not a loss target; generator: short stories left out (evidence below) | `data.window`, `train.ignore_pad_in_loss` |
 | 5 | Weight initialisation | as upstream's constructors leave the model (evidence below) | `train.init` |
 | 6 | Which parameters get weight decay | matrices and embeddings, not biases and norm gains; the released tokenizer shows decay acting on its embedding matrix (below) | `train.optimizer.decay_1d` |
+| 7 | Generator weight EMA: upstream labels its released generator "15k EMA" and states no decay; the paper does not mention one | off; when on, decay 0.999 (no evidence; nothing in the upstream code or the released file), with a warm-up of our own (see "Generator weight EMA") | `train.ema.enabled`, `.decay`, `.warmup` |
 
 Our own choices, also in the configs:
 
@@ -1281,7 +1458,9 @@ $0.95 a month on `ncm-runs` at $0.09 per GiB), the tokenizer recipe 30 (about 10
 month); remove the ones not needed with `modal volume rm`. `ncm-runs` is committed after every save. A save plus the commit measured about 5-7 s for the 88M generator: about 2 %
 of the run time, against at most 5 minutes of GPU time lost when a job is cancelled, crashes or loses its
 container. The estimate includes the saves (7 s each: the timed ones and the final save of every
-job). Local runs keep their configs' values (30 minutes).
+job). A generator run with a weight EMA (`train.ema.enabled=true` in `--overrides`) is estimated with
+1.42 GB per checkpoint and 9.3 s per save (see "Generator weight EMA", "On Modal"). Local runs keep their
+configs' values (30 minutes).
 
 **Phase 1's two checks on H100** (expected with the measured speeds and $4.61/h assumed: H100 plus the
 CPU and memory a job reserves):
@@ -1416,6 +1595,20 @@ Tests marked `official` need the official checkpoint (`NCM_OFFICIAL_CHECKPOINT=/
 `artifacts/tinystories` here or in the upstream checkout) and the validation `.bin`; they are skipped
 otherwise.
 
+`tests/test_weight_ema.py` covers `train.ema` on CPU with the tiny generator: the formula and the warm-up,
+one EMA update per optimizer update with two micro-batches, training bit for bit the same with the EMA on
+and off (weights, optimizer state, logged losses, raw-weight evaluations, checkpoint keys), the evaluation
+of the averaged weights leaving training untouched, the swap putting the weights back after a failure, an
+exact resume, the refusals on resume, the export (`--weights`, the default, the refusal,
+the same state-dict keys, loading through upstream's loader), `evaluate` following the checkpoint with the
+option on or off, and what `check` prints. `tests/test_modal_plan.py` covers the Modal side without Modal:
+the export command with `--weights`, the two evaluation passes and the larger checkpoints in the estimates.
+A two-process run in
+`tests/test_distributed.py` checks that process 0 alone keeps the average and that it is one process's
+average. `tests/test_code_entropy.py` checks the two entropy rows of `check` on hand-made arrays (a level
+where each code determines the next gives 0, independent uniform codes give about log K, the bias on few
+windows) and against a direct count of the checked windows' codes.
+
 ## Not done, not tested
 
 - On CUDA only short runs so far: 40-update speed runs (RTX 4070 BF16, T4 FP16, H100 BF16 with and
@@ -1448,6 +1641,12 @@ otherwise.
   output as its input is not tried.
 - Pad positions are left out of the reconstruction loss only; the VQ loss and the codebook statistics
   still include them (see "How windows are cut").
+- `train.ema` (2026-12-16) has run on CPU only: the tests, the comparison with commit bd393bc and six
+  updates of the real-size generator. Not run on CUDA: the time of the per-update copy off the GPU, the
+  unchanged GPU memory with `device: cpu`, `device: model`, BF16/FP16 autocast, `train.compile` and several
+  GPUs (two CPU processes are tested). No full run with it yet, so whether an EMA at decay 0.999 lowers
+  Gen. PPL is not known. On Modal nothing of it has run: the export's `--weights` and the estimates for a
+  run with an EMA are tested with fakes, and the 9.3 s per save is an assumption.
 - Only the unconditional model (one-token null prefix, first level from the unigram). Conditional
   prefixes, `contextual_prefix`, the context encoder and predicted first levels are refused with an
   error.
