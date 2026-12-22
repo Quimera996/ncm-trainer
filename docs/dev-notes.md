@@ -105,10 +105,30 @@ uv run ncm-train generator --config configs/tinystories/generator.yaml data.code
 uv run ncm-train benchmark --config configs/tinystories/generator.yaml --machine t4 \
   --variant "eager: train.compile=false" --variant "compile: train.compile=true"
 
-# 4. sample with upstream's script, unchanged (uv finds this repo's environment from vendor/ncm)
+# 4. sample: upstream's sampler, optionally with a temperature per level (README, "Sampling")
+uv run ncm-train generate --checkpoint-dir artifacts/tinystories-ours --samples 4
+uv run ncm-train generate --checkpoint-dir artifacts/tinystories-ours --level-temperature 9:0,10:0,11:0,12:0
+# or upstream's script, unchanged (uv finds this repo's environment from vendor/ncm)
 cd vendor/ncm
 uv run python generate.py --config configs/generation/tinystories.yaml --checkpoint-dir ../../artifacts/tinystories-ours
 ```
+
+**Generate.** `ncm-train generate` loads the directory with upstream's `load_generation_config` and
+`Generator` and samples with upstream's `generate_samples`, so default settings reproduce upstream
+`generate.py`. The test runs both on a tiny export (CPU, KV cache and resize matrices on, as upstream's
+defaults) and compares the records. Only the `precision` field differs: upstream records `bf16`, the
+precision it was asked for, and we record `fp32`, the one that ran on CPU. The per-level temperature wraps
+`_sample_level` on the loaded model instance. Upstream's `generate()` calls that method once per predicted
+level, coarse to fine, when it is given the first level's codes. The wrapper counts the calls and passes
+that level's temperature instead of the global one. It checks each call's number of positions against the
+level's length and the number of calls against the number of levels, so a change in upstream's loop fails
+loudly. With `soft_decisions` upstream feeds the next level and the decoded latent from the soft code
+mixture, so the sampled codes are never used: per-level temperatures are refused there, before the model is
+loaded. The other sampling settings either go through `_sample_level` (`cfg_scale` guides the logits inside it)
+or act on the decoded tokens (frequency and adjacency penalties). Upstream's `_sample_level_raw` already treats temperature 0 as argmax before top-k and top-p, so
+argmax and the filters are upstream's own code. The device reaches upstream's loader through
+`$NCM_DEVICE`, set for the load only. The thread count is upstream's (4) while sampling and is restored
+afterwards.
 
 Configs:
 
@@ -1641,12 +1661,13 @@ windows) and against a direct count of the checked windows' codes.
   output as its input is not tried.
 - Pad positions are left out of the reconstruction loss only; the VQ loss and the codebook statistics
   still include them (see "How windows are cut").
-- `train.ema` (2026-12-16) has run on CPU only: the tests, the comparison with commit bd393bc and six
-  updates of the real-size generator. Not run on CUDA: the time of the per-update copy off the GPU, the
-  unchanged GPU memory with `device: cpu`, `device: model`, BF16/FP16 autocast, `train.compile` and several
-  GPUs (two CPU processes are tested). No full run with it yet, so whether an EMA at decay 0.999 lowers
-  Gen. PPL is not known. On Modal nothing of it has run: the export's `--weights` and the estimates for a
-  run with an EMA are tested with fakes, and the 9.3 s per save is an assumption.
+- `train.ema` has run on CUDA in a full TinyStories generator run on one RTX 4070 (BF16, level attention, one
+  GPU): at update 14,288 the EMA weights (decay 0.999) scored Gen. PPL 18.50 against 19.75 for the raw
+  weights. Not run: several GPUs on CUDA (two CPU processes are tested), `train.compile` with it, and Modal
+  (the export's `--weights` and the estimates for a run with an EMA are tested with fakes there).
+- `ncm-train generate` has run on CPU (tests) and MPS (check 1's checkpoint) only. On CUDA, BF16, `--compile`
+  and `--cuda-graphs` with per-level temperatures are untested. The graph is captured with the per-level
+  choice of argmax or sampling baked in, which is what is wanted, but this has not been run.
 - Only the unconditional model (one-token null prefix, first level from the unigram). Conditional
   prefixes, `contextual_prefix`, the context encoder and predicted first levels are refused with an
   error.

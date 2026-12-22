@@ -1,4 +1,4 @@
-"""Command line: `ncm-train tokenizer | generator | evaluate | export | check | encode-codes | benchmark`.
+"""Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark`.
 
 Training also runs as several processes on the GPUs of one machine:
 `torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`
@@ -7,7 +7,11 @@ Training also runs as several processes on the GPUs of one machine:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import shutil
+import sys
+from pathlib import Path
 
 
 def _add_train_args(parser: argparse.ArgumentParser) -> None:
@@ -68,6 +72,41 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--device", default="auto")
     check.add_argument("--precision", default="fp32", choices=["auto", "bf16", "fp16", "fp32"])
     check.add_argument("--out", help="also write the numbers as JSON")
+
+    generate = commands.add_parser(
+        "generate", help="sample text from a checkpoint directory with upstream's sampler (as upstream "
+                         "generate.py), optionally with a temperature per level")
+    generate.add_argument("--checkpoint-dir", required=True, help="official checkpoint directory, or one we exported")
+    generate.add_argument("--config", help="generation config in upstream's format (default: generation.yaml in "
+                                           "the checkpoint directory, as `export` writes it); its checkpoint_dir "
+                                           "is ignored")
+    generate.add_argument("--samples", type=int, help="number of samples (default: the config's)")
+    generate.add_argument("--batch-size", type=int, help="samples per batch (default: the config's)")
+    generate.add_argument("--seed", type=int, help="random seed (default: the config's)")
+    generate.add_argument("--temperature", type=float,
+                          help="temperature of every level without its own (default: the config's; 0 = argmax)")
+    generate.add_argument("--top-k", type=int, help="keep the k most likely codes (0 = all; sampled levels only)")
+    generate.add_argument("--top-p", type=float, help="nucleus sampling (1 = off; sampled levels only)")
+    generate.add_argument(
+        "--level-temperature", action="append", dest="level_temperatures", metavar="LEVEL:T[,LEVEL:T...]",
+        help="temperature of single levels, 1-based levels 2..K (level 1 is drawn from the stored unigram), e.g. "
+             "9:0,10:0,11:0,12:0; 0 = the most likely code (argmax), where top-k and top-p do not apply; may be "
+             "repeated. Changes the sampling procedure: Gen. PPL measured with it is not comparable to upstream "
+             "evaluate.py at default settings")
+    generate.add_argument("--device", default="auto",
+                          help="cuda, mps or cpu (default auto: $NCM_DEVICE, else CUDA, then MPS, then CPU)")
+    generate.add_argument("--precision", default="auto", choices=["auto", "bf16", "fp32"],
+                          help="auto and bf16: BF16 autocast on CUDA, FP32 elsewhere (upstream's default); fp32")
+    generate.add_argument("--format", default="text", choices=["text", "jsonl"],
+                          help="what is printed: text as upstream generate.py prints it, or one JSON record "
+                               "per sample")
+    generate.add_argument("--out", help="also write the records as JSONL to this file (refused if it exists)")
+    for flag, what in (("kv-cache", "reuse the prefix's keys and values across levels"),
+                       ("resize-matmul", "fixed matrices for the codec's resizing"),
+                       ("compile", "compile generator blocks and codec decoder (CUDA only)"),
+                       ("cuda-graphs", "capture and replay inference per batch shape (CUDA only)")):
+        generate.add_argument(f"--{flag}", action=argparse.BooleanOptionalAction, default=True,
+                              help=f"upstream's speed switch: {what} (default: on, as upstream)")
 
     encode = commands.add_parser(
         "encode-codes", help="encode the windows of a generator config once with its frozen tokenizer, for "
@@ -163,6 +202,8 @@ def _run(args: argparse.Namespace) -> None:
         except (FileExistsError, FileNotFoundError, ValueError) as error:
             raise SystemExit(f"ncm-train evaluate: {error}") from error
         print(json.dumps({"event": "evaluated", **result}), flush=True)
+    elif args.command == "generate":
+        _generate(args)
     elif args.command == "encode-codes":
         from ncm_train.codes_cache import encode_for_config
         from ncm_train.config import load_config
@@ -215,6 +256,34 @@ def _run(args: argparse.Namespace) -> None:
         print(format_report(result))
         if args.out:
             write_report(result, args.out)
+
+
+def _generate(args: argparse.Namespace) -> None:
+    from ncm_train.generate import format_text, generate, parse_level_temperatures
+
+    out = Path(args.out) if args.out else None
+    try:
+        if out is not None and out.exists():
+            raise FileExistsError(f"Output already exists: {out}")
+        settings, records = generate(
+            args.checkpoint_dir, config=args.config, samples=args.samples, batch_size=args.batch_size,
+            seed=args.seed, temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
+            level_temperatures=parse_level_temperatures(args.level_temperatures), device=args.device,
+            precision=args.precision, kv_cache=args.kv_cache, compile=args.compile,
+            resize_matmul=args.resize_matmul, cuda_graphs=args.cuda_graphs)
+    except (FileExistsError, FileNotFoundError, ValueError) as error:
+        raise SystemExit(f"ncm-train generate: {error}") from error
+    print(settings.describe(), file=sys.stderr, flush=True)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+    width = max(40, min(100, shutil.get_terminal_size((96, 24)).columns))
+    with out.open("x", encoding="utf-8") if out is not None else contextlib.nullcontext() as stream:
+        for number, record in enumerate(records, 1):
+            line = json.dumps(record, ensure_ascii=False)
+            print(line if args.format == "jsonl" else format_text(record, number, width) + "\n", flush=True)
+            if stream is not None:
+                stream.write(line + "\n")
+                stream.flush()
 
 
 if __name__ == "__main__":

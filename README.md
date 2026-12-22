@@ -110,8 +110,10 @@ cd vendor/ncm
 uv run --with "transformers>=4.51,<5" python evaluate.py --config config/eval/tinystories.yaml \
   --checkpoint-dir "$EXPORT" --out "$EXPORT/genppl"
 
-# sample a few stories (also from vendor/ncm)
-uv run python generate.py --config configs/generation/tinystories.yaml --checkpoint-dir "$EXPORT"
+cd ../..
+
+# 7. sample a few stories (upstream's sampler; see "Sampling")
+uv run ncm-train generate --checkpoint-dir artifacts/tinystories-ours --samples 4
 ```
 
 Notes:
@@ -132,6 +134,47 @@ Notes:
   run on a laptop (Apple MPS or CPU) in minutes.
 - Several GPUs of one machine:
   `uv run torchrun --standalone --nproc_per_node=2 -m ncm_train.cli tokenizer --config ... --machine t4`.
+
+## Sampling
+
+`ncm-train generate` samples text from a checkpoint directory in the official layout: an export, or the
+official checkpoint with upstream's `configs/generation/tinystories.yaml` as `--config`. It runs upstream's
+own sampler (its settings loader, inference class and sample loop), so with default settings it samples
+what upstream `generate.py` samples for the same checkpoint, settings and seed, bit for bit. The tests check
+this on CPU; on MPS it was checked with check 1's checkpoint.
+
+```sh
+uv run ncm-train generate --checkpoint-dir artifacts/tinystories-ours --samples 8 --seed 7
+uv run ncm-train generate --checkpoint-dir artifacts/tinystories-ours --samples 8 \
+  --temperature 0.8 --top-k 50 --top-p 0.9 --format jsonl --out samples.jsonl
+# the most likely code at the four finest levels, sampled codes at the others
+uv run ncm-train generate --checkpoint-dir artifacts/tinystories-ours --level-temperature 9:0,10:0,11:0,12:0
+```
+
+- Settings come from `generation.yaml` in the checkpoint directory (`export` writes it), or from `--config`.
+  `--samples`, `--batch-size`, `--seed`, `--temperature`, `--top-k` and `--top-p` override them, as with
+  upstream's `generate.py`.
+- `--level-temperature LEVEL:T,...` sets the temperature of single levels. Levels are 1-based, 2 to 12:
+  level 1 is drawn from the stored unigram (`inference.level0_unigram`) and has no temperature. The other
+  levels keep `--temperature`. Temperature 0 takes the most likely code (argmax), and top-k and top-p do not
+  apply there. Top-k and top-p apply, with the same k and p, at every level sampled with a temperature
+  above 0. An argmax level draws no random numbers, so the levels after it see other random draws than at
+  default settings. The levels before the first changed level stay the same for the same seed. It is
+  refused with `generation.soft_decisions: true`: upstream then decodes the soft code mixture, not the
+  sampled codes, so the option would have no effect.
+- **This option changes the sampling procedure.** Gen. PPL measured on samples drawn with it is not
+  comparable to numbers from upstream's `evaluate.py` at default settings, such as the table above.
+  Upstream's `evaluate.py` cannot apply it. There is deliberately no `generation.yaml` key for it: upstream
+  reads the same file and would ignore the key without a word.
+- Output: text as upstream prints it, or `--format jsonl` (one record per sample in upstream's format:
+  `task`, `seed`, `batch_size`, `precision`, `generation`, `output`, `raw_ids`; with per-level
+  temperatures, `generation.level_temperatures`). `--out FILE` also writes the records to a new file.
+- `--device auto|cuda|mps|cpu`. `--precision auto` and `bf16` autocast to BF16 on CUDA and run FP32
+  elsewhere, as upstream does; `fp32` turns autocast off. The record names the precision that ran, where
+  upstream records the one it was asked for. Upstream's speed switches (`--[no-]kv-cache`,
+  `--[no-]resize-matmul`, `--[no-]compile`, `--[no-]cuda-graphs`) keep upstream's defaults, all on.
+  Compile and CUDA graphs act on CUDA only.
+- Only the unconditional model is supported, as for training.
 
 ## Hardware
 
