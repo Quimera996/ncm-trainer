@@ -1,6 +1,7 @@
 # RTX 4070 12 GB desktop under WSL2: Linux (Ubuntu in WSL2), BF16, torch 2.15.0+cu132. Measured 2026-12-13
 # with `ncm-train benchmark --check-grads` (every variant below: grads ok). Triton needs the Python headers
-# (`sudo apt install python3.12-dev`); cap WSL's memory in %UserProfile%\.wslconfig (docs/dev-notes.md).
+# (`sudo apt install python3.12-dev`). Cap WSL's memory in %UserProfile%\.wslconfig (`[wsl2]` then
+# `memory=12GB`, pick the number for the machine; `wsl --shutdown` rereads it).
 # The tokenizer numbers need train.lean_quantizer=true on the command line (or in the config): a machine
 # file may not set it, because it changes the codebook EMA's arithmetic and, on CUDA, its reproducibility.
 # Without it the tokenizer runs upstream's quantizer, measured at 1,108 windows/s (batch 64, compile).

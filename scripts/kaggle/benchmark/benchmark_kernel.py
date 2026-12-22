@@ -11,8 +11,7 @@
    variant at the largest batch that its batch-64 peak says fits.
 4. Print the tables, the encode time and the agreement; write everything to /kaggle/working/benchmark/.
 
-Expected runtime on a T4: about 35 min plus the encode (at most FULL_ENCODE_MAX_MINUTES), so 40 to 80 min;
-see docs/dev-notes.md, "Speed options".
+Expected runtime on a T4: about 35 min plus the encode (at most FULL_ENCODE_MAX_MINUTES), so 40 to 80 min.
 """
 
 import glob

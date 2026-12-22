@@ -17,7 +17,7 @@ data:
   valid_offsets: null               # found from the end-of-story tokens
   eos_token_id: 0                   # <|endoftext|>, ends every story
   pad_token_id: 1                   # <|pad|>, never occurs in the stream
-  # GUESS 4 (docs/dev-notes.md, "How windows are cut"): one window per story, starting at the story's first token.
+  # GUESS 4: one window per story, starting at the story's first token.
   # Generator: stories shorter than the window are left out, as samples of the released model show
   # (no story ends before the last position). The first-level unigram is counted on the same windows.
   # Other modes: stream_random, stream_chunks; short_stories: pad | continue.
@@ -74,7 +74,7 @@ train:
   # GUESS 5: weight initialisation. upstream = as upstream's constructors leave the model (torch defaults
   # plus what they set themselves); normal = N(0, 0.02) weights and zero biases, the scheme upstream
   # defines as `_init_weights` but never calls. The evidence in the released generator is weak;
-  # `upstream` is what the released code builds (docs/dev-notes.md, "What was guessed").
+  # `upstream` is what the released code builds.
   init: upstream
   # GUESS 1: share of conditioning codes replaced by random codes of the same codebook, per level:
   # a straight line from the coarsest conditioning level (start) to the finest (end). The paper only

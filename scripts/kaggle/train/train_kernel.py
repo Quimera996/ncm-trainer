@@ -1,6 +1,13 @@
 """Kaggle T4 x2: one training session of a tokenizer or generator run on both GPUs, resumable across sessions.
 
-Edit the settings below, then push (docs/dev-notes.md, "Several GPUs"). Each session:
+Push:
+
+    bash scripts/kaggle/pack_code.sh /tmp/ncm-trainer-code
+    kaggle datasets version -p /tmp/ncm-trainer-code -m "..."   # wait until `kaggle datasets status` says ready
+    kaggle kernels push -p scripts/kaggle/train
+
+For the next session: add this kernel's output to its inputs (`kernel_sources` in kernel-metadata.json),
+set REQUIRE_PREVIOUS = True and push again. Each session:
 
 1. unpacks the code (dataset <your-kaggle-user>/ncm-trainer-code) into /tmp and links the TinyStories files
    (dataset <your-kaggle-user>/ncm-tinystories), as the benchmark kernel does;
@@ -44,7 +51,7 @@ REQUIRE_PREVIOUS = False                          # True from the second session
 SESSION_HOURS = 12.0                              # Kaggle's limit for a GPU session
 MARGIN_MINUTES = 45                               # stop training this long before the limit (last update,
                                                   # checkpoint, evaluation, saving the output)
-NCCL_P2P = False                                  # False sets NCCL_P2P_DISABLE=1 (see docs/dev-notes.md, Several GPUs)
+NCCL_P2P = False                                  # False sets NCCL_P2P_DISABLE=1
 
 W = Path("/kaggle/working")
 INPUT = Path("/kaggle/input")

@@ -1,8 +1,7 @@
 """Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark`.
 
 Training also runs as several processes on the GPUs of one machine:
-`torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`
-(docs/dev-notes.md, "Several GPUs")."""
+`torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`."""
 
 from __future__ import annotations
 

@@ -67,8 +67,7 @@ def refuse_world_size_scaling(vq: torch.nn.Module, world_size: int) -> None:
         raise ValueError(
             "vqvae.vector_quantizer_config.ema_scale_by_world_size must be false with several processes: the "
             "statistics are summed over the processes, so one forward of all of them is one EMA step on the whole "
-            "micro-batch, and train.ema_accumulation already gives the decay per forward "
-            "(docs/dev-notes.md, Several GPUs)"
+            "micro-batch, and train.ema_accumulation already gives the decay per forward"
         )
 
 

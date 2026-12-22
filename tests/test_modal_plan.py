@@ -1291,7 +1291,7 @@ def test_r2_8_the_override_flag_and_the_staleness_rule_are_gone():
     with pytest.raises(SystemExit):
         modal_app._parser().parse_args(["train", "--stage", "generator", "--config", "c.yaml",
                                         "--assume-not-running"])
-    for path in ("cloud/modal_app.py", "cloud/modal_plan.py", "README.md", "docs/dev-notes.md"):
+    for path in ("cloud/modal_app.py", "cloud/modal_plan.py", "README.md", "docs/guide.md"):
         text = (REPO_ROOT / path).read_text()
         for word in ("assume-not-running", "assume_not_running", "STALE", "PENDING_STALE", "doubtful",
                      "POLL_UNREADABLE"):
@@ -1377,10 +1377,6 @@ def test_r3_9_a_failed_training_call_still_gets_the_continue_command():
     text = plan.status_report("runs/x", [(_record(continue_command=command), "fc-A", failed)], 40,
                               1_800_000_000.0 + 600)
     assert "The training call failed; read its log first" in text and text.endswith("\n  " + command)
-
-
-def test_r3_5_the_dev_notes_say_launches_come_from_one_checkout():
-    assert "one checkout at a time" in " ".join((REPO_ROOT / "docs" / "dev-notes.md").read_text().split())
 
 
 # --- generator weight EMA (train.ema) ---------------------------------------------------------------------

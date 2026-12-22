@@ -49,7 +49,7 @@ train:
   compile: false        # torch.compile the trained model
   compile_mode: default # torch.compile mode: default | reduce-overhead | max-autotune | max-autotune-no-cudagraphs
   compile_cache_limit: 64  # with compile: raise dynamo's recompile limits to at least this (its default is 8)
-  compile_allow_cudagraph_accumulation: false  # true: allow a CUDA-graph compile_mode with accumulation (dev notes)
+  compile_allow_cudagraph_accumulation: false  # true: allow a CUDA-graph compile_mode with accumulation
   time_limit_minutes: null   # stop cleanly (with a checkpoint) after this much wall time
   deadline_unix: null   # or at this wall-clock time (seconds since 1970, UTC), e.g. a job's end
   init: upstream        # weight initialisation: upstream | normal (see ncm_train/initialization.py)
@@ -113,8 +113,8 @@ generation:             # written into the export
 export_eval: {}         # written into the export as upstream's `eval` block (for upstream evaluate.py)
 train:
   prefetch_batches: true     # prepare the next batch (windows or codes, corruption draws) while the current one runs
-  level_attention: false     # true: attention level by level in training (same math and dropout; docs/dev-notes.md)
-  flex_attention: false      # true: FlexAttention in training (needs model.dropout 0 and CUDA; see docs/dev-notes.md)
+  level_attention: false     # true: attention level by level in training (same math and dropout)
+  flex_attention: false      # true: FlexAttention in training (needs model.dropout 0 and CUDA)
   loss_chunk_windows: 0      # >0: heads and cross-entropy this many windows at a time (less memory); 0 = all at once
   corruption:
     start: 0.8

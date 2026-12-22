@@ -14,7 +14,7 @@ data:
   valid_offsets: null               # found from the end-of-story tokens
   eos_token_id: 0                   # <|endoftext|>, ends every story
   pad_token_id: 1                   # <|pad|>, never occurs in the stream
-  # GUESS 4 (docs/dev-notes.md, "How windows are cut"): one window per story, starting at the story's first token.
+  # GUESS 4: one window per story, starting at the story's first token.
   # Tokenizer: stories shorter than the window are padded, as the released tokenizer shows (its pad
   # embedding is trained, and it never predicts pad); see train.ignore_pad_in_loss.
   # Other modes: stream_random, stream_chunks; short_stories: skip | continue.
@@ -82,7 +82,7 @@ train:
   # GUESS 5: weight initialisation. upstream = as upstream's constructors leave the model (torch defaults
   # plus what they set themselves); normal = N(0, 0.02) weights and zero biases, the scheme upstream
   # defines as `_init_weights` but never calls. The released tokenizer shows `upstream`: embedding rows
-  # of never-used tokens are N(0, 1) shrunk by weight decay (docs/dev-notes.md, "What was guessed").
+  # of never-used tokens are N(0, 1) shrunk by weight decay.
   init: upstream
   # Pad positions are no reconstruction targets: they are left out of the cross-entropy and of the
   # accuracy in evaluation. The released tokenizer was trained this way (it gets 0 % of pad positions).

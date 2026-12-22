@@ -11,8 +11,7 @@ normal    Linear and Embedding weights N(0, 0.02), Linear biases zero: the GPT-2
           upstream, so there the same rule is applied to its encoder and decoder (never to the
           codebooks or the quantizer's convolutions).
 
-Which one the released checkpoints were trained with is not stated anywhere; docs/dev-notes.md lists the
-evidence found in their weights.
+Which one the released checkpoints were trained with is not stated anywhere.
 """
 
 from __future__ import annotations

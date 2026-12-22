@@ -23,9 +23,13 @@ functions keep no warm containers and have no schedule: an idle deployment costs
 
 Volumes: `ncm-tinystories` holds the data (training jobs mount it read-only at data/), `ncm-runs` holds
 `runs/` and `artifacts/` (run directories, checkpoints, metrics, logs, call records, exports). A GPU job
-starts only with `--max-hours` and `--yes`, after the cost estimate is printed; see docs/dev-notes.md, "Running
-on Modal". The pure parts (prices, speeds, guard, time limit, commands, call states, the order of the
-launch) are in modal_plan.py.
+starts only with `--max-hours` and `--yes`, after the cost estimate is printed. The pure parts (prices,
+speeds, guard, time limit, commands, call states, the order of the launch) are in modal_plan.py.
+
+Launch from one checkout at a time: another machine that deploys different code between this machine's
+check and its spawn is not detected. A pending launch without a call id (its process died during the
+spawn) blocks the run until its deadline; if a job did start, find it with `modal app list` or the
+dashboard and stop it there.
 """
 
 from __future__ import annotations
@@ -864,8 +868,7 @@ def download(run: str = "", export: str = "", dest: str = "", overwrite: bool = 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=plan.CLI, description=(
-        "Jobs on Modal: deployed once, started with spawn, followed with status / logs, stopped with cancel. "
-        "See docs/dev-notes.md, 'Running on Modal'."))
+        "Jobs on Modal: deployed once, started with spawn, followed with status / logs, stopped with cancel."))
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     def command(name, function, **arguments):

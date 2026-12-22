@@ -1086,8 +1086,7 @@ def status_report(target: str | None, calls: list[tuple[dict | None, str, CallSt
         lines.append(f"The run may not be finished. Continue it from the newest checkpoint{note}:\n  "
                      + record["continue_command"])
     elif state.state == FINISHED and not running:
-        lines.append("Nothing is left running. Next: evaluate, export, check, download "
-                     "(docs/dev-notes.md, 'Running on Modal').")
+        lines.append("Nothing is left running. Next: evaluate, export, check, download.")
     return "\n".join(lines)
 
 

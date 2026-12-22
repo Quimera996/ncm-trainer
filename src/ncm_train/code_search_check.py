@@ -17,7 +17,7 @@ the codes with both paths and counts, per level:
 - with `repeats`: the time of each path per level (device synchronised around `repeats` runs) and its peak
   memory above what was allocated before (CUDA only).
 
-`scripts/check_fast_code_search.py` runs it on the TinyStories validation windows (see docs/dev-notes.md).
+`scripts/check_fast_code_search.py` runs it on the TinyStories validation windows.
 """
 
 from __future__ import annotations

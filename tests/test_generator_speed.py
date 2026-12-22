@@ -492,7 +492,7 @@ def test_compiled_flex_and_chunked_training_forward_matches_the_eager_model_on_c
 
 
 def test_check3_recipe_from_the_command_line(dataset, trained_tokenizer, tmp_path, capsys):
-    """The check-3 commands of docs/dev-notes.md on the tiny data: export the tokenizer run, encode the
+    """Check 3's recipe on the tiny data: export the tokenizer run, encode the
     generator's windows with the exported tokenizer, train from the codes and on the fly (prefetch on): the same
     losses, evaluations and weights."""
     export = tmp_path / "export"
