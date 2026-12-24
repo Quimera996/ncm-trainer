@@ -25,7 +25,10 @@ release for check 4.
   RTX 4070, ~19.5 s per update, ~80 GPU-hours.
 - Check 4 NaN: update 14,293 gave a non-finite gradient, caught before the step. Resumed from 14,288
   with seed 43 instead of 42.
-- Next: a learning-rate cool-down from 15,000.
+- Check 4 cool-down: linear lr 2.47e-4 -> 3e-6 over 15,000 -> 17,000, from the 15,000 checkpoint
+  (EMA kept). EMA 18.43 +- 0.19, raw 18.87 +- 0.35. Raw gets better (-0.51), EMA doesn't move. One
+  NaN at 15,187 on the first try; resumed from 15,183 with seed 44, clean to 17,000. ~19 s per update.
+- Takeaway: with weight EMA on, skip the cool-down.
 - 10,000 x 1,024 is the paper's short recipe (appendix F.3). Official for checks 1-3 is the HEAD
   release, not a run of that recipe.
 - Check 3 is check 1's recipe on our compressor: 18.85 -> 21.95 is the compressor. Reconstruction is

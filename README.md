@@ -24,8 +24,10 @@ GPT-2 large, 5 seeds x 256 samples.
 | Official HEAD release (EMA) | 30,000 | 15.10 +- 0.38 |
 
 Our curve: 22.24 at 5,000, 19.67 at 10,000, 18.40 at 15,000. Everything ran on a single 12 GB
-consumer GPU: about 19 h for the compressor and 80 h for the generator. A learning-rate cool-down is
-next and will be added here.
+consumer GPU: about 19 h for the compressor and 80 h for the generator.
+
+Cool-down (lr 2.5e-4 -> 3e-6 over 15,000 -> 17,000): EMA 18.43 +- 0.19, raw 18.87 +- 0.35. Only the
+raw weights get better. EMA already does the job, so the published model stays the 15,000 EMA.
 
 Full results, all checks and run notes: [docs/guide.md](docs/guide.md).
 
