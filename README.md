@@ -33,7 +33,7 @@ Full results, all checks and run notes: [docs/guide.md](docs/guide.md).
 
 ## Weights
 
-[huggingface.co/quimu/ncm-tinystories](https://huggingface.co/quimu/ncm-tinystories). Same layout as the
+[huggingface.co/Quimera996/ncm-tinystories](https://huggingface.co/Quimera996/ncm-tinystories). Same layout as the
 official checkpoints: upstream `generate.py` and `evaluate.py` load it as is.
 
 | File | What |
@@ -45,7 +45,7 @@ official checkpoints: upstream `generate.py` and `evaluate.py` load it as is.
 | `generation.yaml` | sampling config for upstream `generate.py` |
 
 ```sh
-uv run --with huggingface_hub hf download quimu/ncm-tinystories --local-dir artifacts/ncm-tinystories
+uv run --with huggingface_hub hf download Quimera996/ncm-tinystories --local-dir artifacts/ncm-tinystories
 uv run ncm-train generate --checkpoint-dir artifacts/ncm-tinystories --samples 4
 ```
 
