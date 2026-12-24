@@ -80,7 +80,58 @@ uv run ncm-train generate --checkpoint-dir artifacts/ours --samples 8 --seed 7 \
 upstream `evaluate.py` cannot apply it. Top-k and top-p apply at every level sampled with temperature
 above 0. Argmax levels draw no random numbers, so later levels see other draws. Refused with
 `generation.soft_decisions: true`. No `generation.yaml` key on purpose: upstream would ignore it.
-Unconditional model only.
+Unconditional model only (a continuation model: `ncm-train continue`, see Continuation).
+
+## Continuation
+
+`continuation.enabled: true` (`configs/tinystories/generator_continuation.yaml`): the prefix is the
+prompt window's 128 tokens (`model.prefix_len: 128`, `raw_token_prefix`), and the first level of the
+next window is predicted from it (`model.predict_level0`). Upstream's own conditional setup, so
+upstream `generate()` and `generate.py` load the export unchanged.
+
+- **Pairs.** Stories are cut into windows from their first token; window k+1 follows a full window k
+  of the same story and holds at least `continuation.min_successor_tokens` of its tokens (the rest
+  pad). The recipe takes 32: 2,292,261 training pairs. Stories come from `data.*_offsets` (story
+  starts) or from their end tokens. Pairs never cross a story end.
+- **`train.init_from`**: a run, checkpoint or export to start from (fresh starts only). Same
+  architecture except `prefix_len`, `predict_level0`, `context_length`; only the first level's head
+  is new. `train.init_from_weights`: null takes a run's EMA when it has one, else its raw weights; an
+  export gives what it holds. `ema` / `raw` force one and refuse a source without it. The checkpoint
+  records which (`extra.init_from.weights`) and, for an EMA, its decay, warm-up and update count
+  (`extra.init_from.weights_ema`, also printed): an early average is mostly the source's random init.
+- **EMA.** The recipe runs with `train.ema` on (0.999), like the 15k run. The run's own average
+  starts from the weights it starts from, not from the source's average. Evaluation reports
+  `valid_cross_entropy_ema`, `_ema_by_level`, `valid_cross_entropy_after_first_ema` and
+  `valid_mismatched_cross_entropy_ema`; the export holds the average unless `--weights raw`, plus
+  `prompts.pickle` / `references.pickle` (16 validation pairs) for upstream `generate.py`.
+- **Metrics.** `valid_cross_entropy` covers all levels; `valid_cross_entropy_after_first` levels
+  2..K (not comparable with an unconditional run: other windows); `valid_mismatched_cross_entropy`
+  gives each window the prompt of another story (equal = the prompt is not used).
+  `ncm-train continue-eval --baseline <unconditional export>` scores both models on the same windows
+  and records each file's `weights` and `weights_ema`.
+- **Batch 16.** 768 positions per sequence: batch 32 does not fit 12 GB. The machine files set 32,
+  so pass `train.batch_size=16`. Estimate (not measured): about 78 pairs/s on the 4070, 36 h for
+  the recipe; about 8 h on an H100.
+
+`ncm-train continue`:
+
+| Option | What it does |
+| --- | --- |
+| `--prompt TEXT`, `--prompt-file FILE` | One prompt. Its last 128 tokens are the prompt; the file's final line break is dropped. |
+| `--prompts-jsonl FILE --out FILE` | One JSON object per line with `name` and `prompt` (MultiPL-E's problems). Writes JSONL `{"name", "completions", "prompt_tokens", "padded", "whitespace_mismatch"}`: the continuation text only, to append to the prompt as given. The prompt's trailing whitespace (the line break after a signature) is held back from the model, whose BPE joins a line break with the indentation after it, and taken off the front of each completion; `whitespace_mismatch` counts samples that did not start with it (kept as written). Settings and prompts are checked before anything is written; the file is written as `FILE.<pid>-<random>.partial`, a name of the run's own, and renamed when done. The summary (padded count, batch size, device, precision, export directory and its weights, `ema` or `raw`) is printed and written to `FILE.meta.json`. |
+| `--samples N` `--batch-size B` | Samples per prompt, drawn B at a time. The samples depend on B: another batch size gives other samples. |
+| `--windows W` | Windows per sample, each prompted by the one before; stops at the end token. |
+| `--seed` `--temperature` `--top-k` `--top-p` | Sampling. Each prompt is seeded from (seed, name): same seed, batch size and device, same completions, whatever else the file holds. |
+
+`--out` of a single prompt and the batch summary record `checkpoint_dir`, `weights` (`ema`, `raw`, or
+`not recorded` for an export that does not say) and `weights_ema`.
+
+A prompt shorter than 128 tokens is padded at the end (upstream masks those positions). The model was
+trained on full prompts only, so expect worse results there; the summary counts them.
+`ncm-train generate` and `ncm-train check` refuse a continuation export (`predict_level0` and a prompt of
+exactly one tokenizer window) and name the command to use; other conditional exports (XSum, Sudoku, and
+WMT14, whose 96-token source is longer than its 64-token window) get the refusals they always got, and
+`continue` refuses them.
 
 ## Hardware
 

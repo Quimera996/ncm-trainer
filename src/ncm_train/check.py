@@ -16,7 +16,7 @@ import torch
 from omegaconf import OmegaConf
 
 from ncm_train.checkpoint import load_checkpoint
-from ncm_train.conditioning import require_supported
+from ncm_train.conditioning import is_continuation_model, require_supported
 from ncm_train.data import open_windows
 from ncm_train.evaluation import generator_metrics, stored_utilization, tokenizer_metrics
 from ncm_train.export import (
@@ -81,6 +81,11 @@ def run_check(checkpoint_dir: str | Path, data_config, *, device: str = "auto", 
                 f"{fingerprint[:12]}). The two files do not belong together."
             )
         pairing = "matches" if recorded is not None else "not recorded"
+        # upstream's other conditional models (XSum, Sudoku, WMT14): require_supported refuses them
+        if is_continuation_model(model.predict_level0, model.prefix_len, vqvae.context_length):
+            raise ValueError(f"{checkpoint_dir / GENERATOR_FILE} is a continuation model (prefix_len "
+                             f"{model.prefix_len}): `ncm-train check` measures unconditional generators; use "
+                             f"`ncm-train continue-eval`")
         require_supported(model)
     result = {
         "checkpoint_dir": str(checkpoint_dir),

@@ -234,3 +234,77 @@ def generator_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, batches: I
         "accuracy_by_level": per_level_mean(hit_sum / windows_seen, lengths),
         "predicted_level_lengths": lengths,
     }
+
+
+def mismatched_indices(pairs, indices: np.ndarray) -> np.ndarray:
+    """For every pair of `indices` another pair of the set whose prompt comes from a different story: the pair half
+    the set away, or the first one after it from another story. Needs pairs of at least two stories."""
+    stories = pairs.stories(indices)
+    if len(np.unique(stories)) < 2:
+        raise ValueError(f"the mismatched-prompt metric needs evaluation pairs of at least two stories; these "
+                         f"{len(indices)} pair(s) are all from one (raise eval.max_windows)")
+    count, others = len(indices), np.empty_like(indices)
+    for position in range(count):
+        other = (position + count // 2) % count
+        while stories[other] == stories[position]:
+            other = (other + 1) % count
+        others[position] = indices[other]
+    return others
+
+
+@torch.no_grad()
+def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, eos_token_id: int,
+                         precision: Precision, batch_size: int, max_windows: int = 0, codes=None) -> dict:
+    """Validation cross-entropy of a continuation model on the first `max_windows` pairs of `pairs` (`WindowPairs`;
+    0 = all), with clean conditioning: the next window given its prompt. `codes`: the cached codes of the successor
+    windows (a `CodesCache` over the same pairs), else they are encoded.
+
+    cross_entropy                   mean over all predicted code positions, the first level included
+    cross_entropy_by_level          mean within each level (levels 1..K)
+    accuracy_by_level               share of codes whose most likely prediction is the true code
+    cross_entropy_after_first       mean over levels 2..K: the positions an unconditional generator predicts. Not
+                                    comparable with an unconditional run's `valid_cross_entropy`: these windows are
+                                    later windows of stories, most of them padded story ends, not story starts.
+                                    `ncm-train continue-eval --baseline` scores both models on the same windows.
+    mismatched_cross_entropy        `cross_entropy` with every successor given the prompt of a pair of another story
+                                    (about half the set away): how much the model uses its prompt (equal = not at all)
+    """
+    from ncm_train.conditioning import predicted_lengths
+
+    was_training = model.training
+    model.eval()
+    device = next(model.parameters()).device
+    lengths = predicted_lengths(vqvae, model)
+    first = level_lengths(vqvae)[0] if model.predict_level0 else 0
+    indices = pairs.evaluation_indices(max_windows)
+    if len(indices) == 0:
+        raise ValueError("No evaluation windows")
+    others = mismatched_indices(pairs, indices)
+    sums = {name: torch.zeros(sum(lengths), dtype=torch.float64) for name in ("loss", "hits", "mismatched")}
+    for start in range(0, len(indices), batch_size):
+        part = indices[start : start + batch_size]
+        values = codes.get(part) if codes is not None else pairs.get(part)
+        values = torch.from_numpy(np.asarray(values, dtype=np.int64)).to(device)
+        for prompt_indices, name in ((part, "loss"), (others[start : start + batch_size], "mismatched")):
+            prompts = torch.from_numpy(pairs.prompts(prompt_indices)).to(device)
+            if codes is not None:
+                inputs, targets = generator_inputs_from_codes(vqvae, model, values, eos_token_id, prompts=prompts)
+            else:
+                inputs, targets = generator_inputs(vqvae, model, values, eos_token_id, prompts=prompts)
+            with precision.autocast():
+                logits = model(inputs)
+            sums[name] += per_position_cross_entropy(logits, targets).sum(dim=0).cpu().double()
+            if name == "loss":
+                sums["hits"] += (logits.argmax(dim=-1) == targets).sum(dim=0).cpu().double()
+    model.train(was_training)
+    count = len(indices)
+    per_position = sums["loss"] / count
+    return {
+        "windows": count,
+        "cross_entropy": float(per_position.mean()),
+        "cross_entropy_by_level": per_level_mean(per_position, lengths),
+        "accuracy_by_level": per_level_mean(sums["hits"] / count, lengths),
+        "cross_entropy_after_first": float(per_position[first:].mean()),
+        "mismatched_cross_entropy": float((sums["mismatched"] / count).mean()),
+        "predicted_level_lengths": lengths,
+    }

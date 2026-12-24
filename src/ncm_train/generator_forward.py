@@ -5,8 +5,9 @@ Upstream's `NextConceptTransformer.forward` runs the transformer and then every 
 the logits of all predicted levels at once, [batch, positions, codebook size]. `hidden_states` is that forward up to
 the last layer norm (the input of the heads), and `head_logits` the head loop after it: `head_logits(model,
 hidden_states(model, x))` is `model(x)`, the same operations in the same order (the tests compare them bit for
-bit). Only the unconditional setup the trainer supports (`require_supported`: no context encoder, no level-0
-prediction or queries, a one-token prefix, no prefix padding) is reproduced.
+bit). Only the setups the trainer supports (`require_supported`: no context encoder, no level-0 queries, no prefix
+padding) are reproduced: the unconditional one (a one-token prefix) and continuation (a prompt of `prefix_len`
+tokens as the prefix, the first level predicted from the prompt's last positions, upstream's `predict_level0`).
 
 `GeneratorForward` is the module the trainer runs (and compiles) instead of the model when an option is on; the
 model's own forward (and with it evaluation, the export and upstream's scripts) is not touched.
@@ -144,10 +145,11 @@ def block_forward(block: torch.nn.Module, x: torch.Tensor, rope, rotary: Callabl
 def hidden_states(model: torch.nn.Module, x: torch.Tensor, block_mask=None,
                   layout: LevelLayout | None = None) -> torch.Tensor:
     """The output of the generator's last layer norm at the predicted positions, [batch, positions, n_embd]:
-    upstream's `forward` and `_run_stack` up to the heads. With `block_mask` (a FlexAttention block mask of the
-    same pattern, `flex_block_mask`) every block attends with FlexAttention, as upstream's `use_flex_attention`
-    path does; with `layout` (`level_layout`) level by level (`level_attention`); otherwise with the dense mask
-    through SDPA, as upstream's default path."""
+    upstream's `forward` and `_run_stack` up to the heads. With `predict_level0` the first level's positions come
+    first: the prompt's last positions, which upstream's `_level0_slice` reads (no prefix padding). With
+    `block_mask` (a FlexAttention block mask of the same pattern, `flex_block_mask`) every block attends with
+    FlexAttention, as upstream's `use_flex_attention` path does; with `layout` (`level_layout`) level by level
+    (`level_attention`); otherwise with the dense mask through SDPA, as upstream's default path."""
     prefix = model.prefix_len
     z_prefix = x[:, :prefix, :]
     x_target = x[:, prefix:, :]
@@ -175,13 +177,19 @@ def hidden_states(model: torch.nn.Module, x: torch.Tensor, block_mask=None,
         for block in model.transformer.blocks:
             h = block(h, attn_mask=model.attn_mask_for_masking, rope_cos_sin=rope)
     h = model.transformer.ln_f(h)
+    if model.predict_level0:
+        first = int(model.levels[0])
+        return torch.cat([h[:, prefix - first : prefix, :], h[:, prefix:, :]], dim=1)
     return h[:, prefix:, :]
 
 
 def head_logits(model: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
     """Upstream's head loop: every predicted level's positions through its head, padded to the largest codebook,
-    concatenated: [batch, positions, codebook size]."""
+    concatenated: [batch, positions, codebook size]. With `predict_level0` the first level's head comes first."""
     logits, offset = [], 0
+    if model.predict_level0:
+        offset = int(model.levels[0])
+        logits.append(model._pad_vocab(model.lm_head_l0(hidden[:, :offset, :])))
     for index, level in enumerate(model.levels[model._lvl_first:]):
         logits.append(model._pad_vocab(model.lm_heads[index](hidden[:, offset : offset + level, :])))
         offset += level
@@ -239,11 +247,12 @@ class GeneratorForward(torch.nn.Module):
     attributes, made here, outside any compiled code), so the model's state dict and checkpoints are unchanged."""
 
     def __init__(self, model: torch.nn.Module, device: torch.device, attention: str = "default",
-                 return_hidden: bool = False):
+                 return_hidden: bool = False, conditional: bool = False):
         super().__init__()
         if attention not in ATTENTIONS:
             raise ValueError(f"attention must be one of {ATTENTIONS}, got {attention!r}")
-        require_supported(model)
+        # the unconditional setup, or with `conditional` (a continuation run) the continuation setup too
+        require_supported(model, conditional=conditional)
         self.model = model
         self.attention = attention
         self.return_hidden = bool(return_hidden)

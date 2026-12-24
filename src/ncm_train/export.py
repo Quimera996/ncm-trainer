@@ -8,6 +8,9 @@
     <out>/config.yaml      the upstream model config (task, checkpoints, data, model, tokenizer, generation)
     <out>/generation.yaml  a config for upstream `generate.py` that points at config.yaml
     <out>/<pre-tokenizer files>, e.g. the BPE vocabulary and merges
+    <out>/prompts.pickle, references.pickle
+                           continuation runs only: validation prompts and the windows that follow them, as token
+                           ids, the inputs of upstream `generate.py` (its `data.test` and `data.test_refs`)
 
 `tokenizer_fingerprint` and `weights` are the keys the official files do not have; upstream ignores
 them. The first is a hash of the weights of the tokenizer the generator was trained on: `ncm-train
@@ -40,6 +43,7 @@ from __future__ import annotations
 
 import copy
 import os
+import pickle
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +66,10 @@ RELATIVE_PATH_KEY = "tokenizer_relative_path"
 WEIGHTS_KEY = "weights"            # in generator.pt's `inference`: which weights `model` holds
 WEIGHTS_EMA_KEY = "weights_ema"    # with `ema`: {decay, warmup, updates} of the average
 WEIGHT_CHOICES = ("raw", "ema")
+# Continuation exports: validation prompts for upstream `generate.py` (how many, and the file names).
+CONTINUATION_PROMPTS = 16
+PROMPTS_FILE = "prompts.pickle"
+REFERENCES_FILE = "references.pickle"
 STAGED_SUFFIX = ".staged"
 # The pre-tokenizer settings upstream rewrites to files inside the checkpoint directory,
 # and the name each file has under `checkpoints`.
@@ -75,6 +83,7 @@ class _Staged:
     payloads: dict[str, dict] = field(default_factory=dict)  # file name -> torch payload
     copies: dict[str, Path] = field(default_factory=dict)    # file name -> file to copy
     texts: dict[str, str] = field(default_factory=dict)      # file name -> text
+    blobs: dict[str, bytes] = field(default_factory=dict)    # file name -> bytes
 
     def install(self, out_dir: Path) -> None:
         """Write everything under temporary names, then rename into place."""
@@ -90,6 +99,9 @@ class _Staged:
             for name, text in self.texts.items():
                 staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
                 staged[-1][0].write_text(text, encoding="utf-8")
+            for name, blob in self.blobs.items():
+                staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
+                staged[-1][0].write_bytes(blob)
         except BaseException:
             for temporary, _ in staged:
                 temporary.unlink(missing_ok=True)
@@ -345,6 +357,26 @@ def ema_text(record: dict) -> str:
     return f"decay {record['decay']}{' with warm-up' if record['warmup'] else ''}, {record['updates']} updates"
 
 
+def _continuation_inputs(config: dict, window_length: int) -> tuple[list, list] | None:
+    """The first `CONTINUATION_PROMPTS` validation pairs of a continuation run, as upstream `generate.py` reads its
+    inputs: prompts (token ids) and references (the successor's tokens of the story). None, with a warning, when the
+    run's validation data cannot be read here."""
+    from ncm_train.data import generator_windows
+
+    try:
+        pairs = generator_windows(OmegaConf.create(config), "valid", window_length)
+    except (OSError, ValueError) as error:
+        print(f"[export] warning: no {PROMPTS_FILE} written, the run's validation data cannot be read ({error}); "
+              f"upstream generate.py needs prompts for a continuation model (or use `ncm-train continue`)",
+              flush=True)
+        return None
+    indices = pairs.evaluation_indices(CONTINUATION_PROMPTS)
+    prompts = [row.tolist() for row in pairs.prompts(indices)]
+    references = [row[:count].tolist() for row, count in zip(pairs.get(indices), pairs.successor_lengths(indices),
+                                                               strict=True)]
+    return prompts, references
+
+
 def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer: dict | None = None,
                      given_tokenizer: str | Path | None = None, weights: str = "raw") -> None:
     """Collect the files of a generator export into `staged`. `tokenizer` is the payload of a
@@ -379,10 +411,18 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
         inference[WEIGHTS_EMA_KEY] = _ema_record(checkpoint)
 
     staged.payloads[GENERATOR_FILE] = {"model": state, "inference": inference}
+    data, data_dir = {}, {}
+    if (config.get("continuation") or {}).get("enabled"):
+        inputs = _continuation_inputs(config, int(tokenizer_config["vqvae"]["context_length"]))
+        if inputs is not None:
+            staged.blobs[PROMPTS_FILE] = pickle.dumps(inputs[0])
+            staged.blobs[REFERENCES_FILE] = pickle.dumps(inputs[1])
+            data = {"test": PROMPTS_FILE, "test_refs": REFERENCES_FILE}
+            data_dir = {"data_dir": str(out_dir.resolve())}
     full_config = {
         "task": config["task"],
         "checkpoints": files,
-        "data": {},
+        "data": data,
         "model": model_config,
         "tokenizer": tokenizer_config,
         "generation": generation,
@@ -393,6 +433,7 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
     staged.texts[GENERATION_FILE] = OmegaConf.to_yaml(OmegaConf.create({
         "model_config": CONFIG_FILE,
         "checkpoint_dir": str(out_dir.resolve()),
+        **data_dir,
         "samples": 4,
         "batch_size": 4,
         "seed": 7,
@@ -401,12 +442,13 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
 
 
 def _report(out_dir: Path, staged: _Staged) -> None:
-    names = [*staged.payloads, *staged.copies, *staged.texts]
+    names = [*staged.payloads, *staged.copies, *staged.texts, *staged.blobs]
     print(f"[export] wrote {', '.join(names)} into {out_dir}", flush=True)
     if GENERATION_FILE in staged.texts:
         print(
             f"[export] note: {GENERATION_FILE} names this directory by its absolute path. After copying or "
-            f"moving the export, pass --checkpoint-dir <new place> to upstream generate.py.",
+            f"moving the export, pass --checkpoint-dir <new place> to upstream generate.py"
+            f"{' (and --data-dir <new place>: the prompts are there)' if PROMPTS_FILE in staged.blobs else ''}.",
             flush=True,
         )
 

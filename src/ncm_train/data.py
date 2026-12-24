@@ -179,6 +179,125 @@ class TokenWindows:
             yield self.get(indices[start : start + batch_size])
 
 
+class WindowPairs:
+    """Pairs of a prompt and the window after it, from one story, for continuation training.
+
+    A story is cut into windows from its first token: window k holds its tokens k * length .. (k + 1) * length - 1.
+    A pair is a window k (the successor, what the generator writes) with the `prompt_windows` windows before it (the
+    prompt, the generator's prefix), all inside the same story. The prompt windows are always full. The successor
+    holds at least `min_successor_tokens` tokens of the story (its end-of-story token counts); the rest of it is
+    filled with `pad_token_id`. Pairs are numbered story by story, successor by successor.
+
+    Behaves like `TokenWindows` over the successor windows (`get`, `sample`, `sample_indices`, `identity`,
+    `evaluation_indices`, `in_order`, `spec.length`), so the first-level unigram and a codes cache work on them
+    unchanged; `prompts` gives the prompts of the same pairs. Sampling is stateless as in `TokenWindows`."""
+
+    def __init__(self, tokens: np.ndarray, offsets: np.ndarray, length: int, prompt_windows: int = 1,
+                 min_successor_tokens: int | None = None, pad_token_id: int | None = None):
+        length, prompt_windows = int(length), int(prompt_windows)
+        minimum = length if min_successor_tokens is None else int(min_successor_tokens)
+        if prompt_windows < 1:
+            raise ValueError(f"prompt_windows must be at least 1, got {prompt_windows}")
+        if not 1 <= minimum <= length:
+            raise ValueError(f"min_successor_tokens must be 1 .. {length} (the window length), got {minimum}")
+        if minimum < length and pad_token_id is None:
+            raise ValueError("a successor shorter than the window (min_successor_tokens below the window length) "
+                             "needs data.pad_token_id")
+        offsets = np.asarray(offsets, dtype=np.int64)
+        if offsets[0] != 0 or offsets[-1] != len(tokens) or np.any(np.diff(offsets) <= 0):
+            raise ValueError("Offsets must rise from 0 to the stream length")
+        self.tokens = tokens
+        self.prompt_windows = prompt_windows
+        self.min_successor_tokens = minimum
+        self.padded = minimum < length
+        self.spec = WindowSpec(length=length, mode="story_start", short_stories="pad" if self.padded else "skip",
+                               pad_token_id=pad_token_id if self.padded else None)
+        story_lengths = np.diff(offsets)
+        # successor windows k = prompt_windows .. (story length - minimum) // length of every story
+        counts = np.maximum(0, (story_lengths - minimum) // length - prompt_windows + 1)
+        self._count = int(counts.sum())
+        if self._count == 0:
+            raise ValueError(f"No story holds {prompt_windows} full window(s) of {length} tokens and "
+                             f"{minimum} more")
+        story = np.repeat(np.arange(len(counts), dtype=np.int64), counts)
+        first_pair = np.cumsum(counts) - counts
+        window = prompt_windows + np.arange(self._count, dtype=np.int64) - np.repeat(first_pair, counts)
+        self._starts = offsets[:-1][story] + window * length  # where each successor starts
+        self._real = np.minimum(length, story_lengths[story] - window * length)  # its tokens of the story
+        self._story = story.astype(np.int32 if len(counts) < 2**31 else np.int64)  # which story each pair is from
+        del story, window
+
+    def __len__(self) -> int:
+        return self._count
+
+    def starts(self, indices: np.ndarray) -> np.ndarray:
+        return self._starts[np.asarray(indices, dtype=np.int64)]
+
+    def get(self, indices: np.ndarray) -> np.ndarray:
+        """The successor windows of pairs `indices`, int64 [len(indices), length], padded after the story."""
+        indices = np.asarray(indices, dtype=np.int64)
+        length = self.spec.length
+        positions = self._starts[indices][:, None] + np.arange(length, dtype=np.int64)[None, :]
+        windows = np.asarray(self.tokens[np.minimum(positions, len(self.tokens) - 1)], dtype=np.int64)
+        if not self.padded:
+            return windows
+        inside = np.arange(length)[None, :] < self._real[indices][:, None]
+        return np.where(inside, windows, self.spec.pad_token_id)
+
+    def prompts(self, indices: np.ndarray) -> np.ndarray:
+        """The prompts of pairs `indices`: the `prompt_windows` full windows before each successor, int64
+        [len(indices), prompt_windows x length]."""
+        indices = np.asarray(indices, dtype=np.int64)
+        width = self.prompt_windows * self.spec.length
+        positions = self._starts[indices][:, None] - width + np.arange(width, dtype=np.int64)[None, :]
+        return np.asarray(self.tokens[positions], dtype=np.int64)
+
+    def stories(self, indices: np.ndarray) -> np.ndarray:
+        """The story (its number in the stream) each pair of `indices` comes from."""
+        return self._story[np.asarray(indices, dtype=np.int64)].astype(np.int64)
+
+    def successor_lengths(self, indices: np.ndarray) -> np.ndarray:
+        """How many tokens of the story each successor holds (the rest is padding)."""
+        return self._real[np.asarray(indices, dtype=np.int64)].copy()
+
+    def sample_indices(self, seed: int, step: int, micro: int, batch_size: int,
+                       stream: int = STREAM_DATA) -> np.ndarray:
+        """Indices of the pairs of a training batch: drawn uniformly with replacement, as `TokenWindows` does."""
+        rng = np.random.default_rng(derived_seed(seed, stream, step, micro))
+        return rng.integers(0, self._count, size=batch_size)
+
+    def sample(self, seed: int, step: int, micro: int, batch_size: int, stream: int = STREAM_DATA) -> np.ndarray:
+        return self.get(self.sample_indices(seed, step, micro, batch_size, stream))
+
+    def identity(self) -> dict:
+        """As `TokenWindows.identity`, for the successor windows: a hash of every successor's start and length and
+        of the pairing settings (mode `story_pairs`, so codes of plain windows are never taken for these)."""
+        digest = hashlib.sha256(f"prompt_windows:{self.prompt_windows}:min:{self.min_successor_tokens}".encode())
+        chunk = 1 << 20
+        for values in (self._starts, self._real):
+            for start in range(0, self._count, chunk):
+                digest.update(np.asarray(values[start : start + chunk], dtype="<i8").tobytes())
+        return {
+            "length": int(self.spec.length),
+            "mode": "story_pairs",
+            "short_stories": self.spec.short_stories,
+            "pad_token_id": self.spec.pad_token_id,
+            "count": int(self._count),
+            "starts_sha256": digest.hexdigest(),
+        }
+
+    def evaluation_indices(self, max_windows: int = 0) -> np.ndarray:
+        """The fixed evaluation set: the first `max_windows` pairs (0 = all)."""
+        indices = np.arange(self._count, dtype=np.int64)
+        return indices if max_windows <= 0 else indices[:max_windows]
+
+    def in_order(self, batch_size: int, max_windows: int = 0):
+        """The successor windows of the evaluation set, in order, in batches."""
+        indices = self.evaluation_indices(max_windows)
+        for start in range(0, len(indices), batch_size):
+            yield self.get(indices[start : start + batch_size])
+
+
 def open_tokens(path: str | Path, dtype: str) -> np.ndarray:
     path = Path(path)
     if not path.is_file():
@@ -227,6 +346,50 @@ def open_windows(data_config, split: str, window_length: int) -> TokenWindows:
         else:
             offsets = story_offsets_from_eos(tokens, int(data_config["eos_token_id"]))
     return TokenWindows(tokens, spec, offsets)
+
+
+def open_pairs(data_config, split: str, window_length: int, prompt_windows: int = 1,
+               min_successor_tokens: int | None = None, prompt_pad_token_id: int | None = None) -> WindowPairs:
+    """Build the `WindowPairs` of `split` from the `data` block of a config: stories as `open_windows` finds them
+    (the offsets file, or the end-of-story tokens). Ids that are told from text by their value must not occur in
+    the stream (the whole stream is scanned for them): the pad token's id when successors are padded, as
+    `open_windows` checks, and `prompt_pad_token_id` (the model's `prefix_pad_token_id`), whose prompt positions
+    upstream's generation masks out."""
+    tokens = open_tokens(data_config[f"{split}_bin"], data_config.get("dtype", "uint16"))
+    pad = data_config.get("pad_token_id")
+    pairs_pad = None if pad is None else int(pad)
+    reserved = {}
+    if min_successor_tokens is not None and int(min_successor_tokens) < int(window_length) and pad is not None:
+        reserved[pairs_pad] = "data.pad_token_id (padded successors need an id the text never uses)"
+    if prompt_pad_token_id is not None:
+        reserved.setdefault(int(prompt_pad_token_id), "model.prefix_pad_token_id (generation masks prompt positions "
+                                                      "holding it, so the text must never use it)")
+    for token_id, what in reserved.items():
+        position = first_occurrence(tokens, token_id)
+        if position is not None:
+            raise ValueError(f"{token_id} occurs in {data_config[f'{split}_bin']} (first at position {position}): "
+                             f"{what}")
+    offsets_path = data_config.get(f"{split}_offsets")
+    if offsets_path:
+        offsets = np.load(offsets_path, allow_pickle=False)
+    else:
+        offsets = story_offsets_from_eos(tokens, int(data_config["eos_token_id"]))
+    return WindowPairs(tokens, offsets, window_length, prompt_windows, min_successor_tokens, pairs_pad)
+
+
+def generator_windows(config, split: str, window_length: int):
+    """The windows a generator run with `config` trains and evaluates on: `open_windows`, or with continuation the
+    `open_pairs` of one prompt window (`model.prefix_len` must be the window length)."""
+    if not config.get("continuation", {}).get("enabled", False):
+        return open_windows(config.data, split, window_length)
+    prefix = int(config.model.prefix_len)
+    if prefix != int(window_length):
+        raise ValueError(f"continuation: model.prefix_len ({prefix}) must equal the window length ({window_length}): "
+                         f"the prompt is the window before (one window for now)")
+    prompt_pad = config.model.get("prefix_pad_token_id")
+    return open_pairs(config.data, split, window_length, prompt_windows=1,
+                      min_successor_tokens=config.continuation.min_successor_tokens,
+                      prompt_pad_token_id=None if prompt_pad is None else int(prompt_pad))
 
 
 def to_device(windows: np.ndarray, device: torch.device) -> torch.Tensor:
