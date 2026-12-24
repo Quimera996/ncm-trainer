@@ -19,7 +19,9 @@ together. The second says which weights `model` holds: `raw`, the weights the op
 `ema`, their running average (`train.ema`; then `weights_ema` holds its decay, warm-up and number of
 updates; the decay and warm-up are those of the session that wrote the checkpoint, and a resume may have
 changed them along the way). The `model` state dict has the same keys either way. A run with an EMA is exported with the
-averaged weights unless `--weights raw`; a run without one has raw weights only.
+averaged weights unless `--weights raw`; a run without one has raw weights only. A continuation run trained with short
+prompts (`continuation.short_prompt_fraction` above 0) also records `short_prompts` ({fraction, min_prompt_tokens,
+line_end}), so `ncm-train continue` knows a padded prompt of at least that many tokens is one it was trained on.
 
 A generator export needs the tokenizer the run was trained on. It is taken from `--tokenizer` when
 given, else from the export directory, else from the path the run recorded (absolute), the path
@@ -66,6 +68,7 @@ RELATIVE_PATH_KEY = "tokenizer_relative_path"
 WEIGHTS_KEY = "weights"            # in generator.pt's `inference`: which weights `model` holds
 WEIGHTS_EMA_KEY = "weights_ema"    # with `ema`: {decay, warmup, updates} of the average
 WEIGHT_CHOICES = ("raw", "ema")
+SHORT_PROMPTS_KEY = "short_prompts"  # in generator.pt's `inference`, runs trained with short prompts only
 # Continuation exports: validation prompts for upstream `generate.py` (how many, and the file names).
 CONTINUATION_PROMPTS = 16
 PROMPTS_FILE = "prompts.pickle"
@@ -357,6 +360,18 @@ def ema_text(record: dict) -> str:
     return f"decay {record['decay']}{' with warm-up' if record['warmup'] else ''}, {record['updates']} updates"
 
 
+def short_prompt_record(config: dict) -> dict | None:
+    """What `generator.pt` records of a run trained with short prompts (`continuation.short_prompt_fraction` above
+    0), for `ncm-train continue`: the share and the least prompt length. None for every other run (its export is as
+    before)."""
+    continuation = config.get("continuation") or {}
+    fraction = float(continuation.get("short_prompt_fraction") or 0.0)
+    if not continuation.get("enabled") or fraction <= 0:
+        return None
+    return {"fraction": fraction, "min_prompt_tokens": int(continuation["min_prompt_tokens"]),
+            "line_end": float(continuation["short_prompt_line_end"])}
+
+
 def _continuation_inputs(config: dict, window_length: int) -> tuple[list, list] | None:
     """The first `CONTINUATION_PROMPTS` validation pairs of a continuation run, as upstream `generate.py` reads its
     inputs: prompts (token ids) and references (the successor's tokens of the story). None, with a warning, when the
@@ -364,7 +379,7 @@ def _continuation_inputs(config: dict, window_length: int) -> tuple[list, list] 
     from ncm_train.data import generator_windows
 
     try:
-        pairs = generator_windows(OmegaConf.create(config), "valid", window_length)
+        pairs = generator_windows(OmegaConf.create(config), "valid", window_length, short_prompts=False)
     except (OSError, ValueError) as error:
         print(f"[export] warning: no {PROMPTS_FILE} written, the run's validation data cannot be read ({error}); "
               f"upstream generate.py needs prompts for a continuation model (or use `ncm-train continue`)",
@@ -405,6 +420,9 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
         FINGERPRINT_KEY: extra["tokenizer_fingerprint"],
         WEIGHTS_KEY: weights,
     }
+    short = short_prompt_record(config)
+    if short is not None:
+        inference[SHORT_PROMPTS_KEY] = short
     if weights == "ema":
         # through the model, so the keys, the buffers and any shared parameter are the raw state dict's
         state = averaged_state(model, extra[EMA_STATE_KEY])

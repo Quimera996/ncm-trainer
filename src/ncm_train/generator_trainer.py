@@ -12,7 +12,15 @@ from ncm_train.checkpoint import load_checkpoint, state_fingerprint
 from ncm_train.codes_cache import CodesCache, open_codes
 from ncm_train.conditioning import generator_inputs, generator_inputs_from_codes, predicted_lengths, require_supported
 from ncm_train.corruption import corruption_rates, corruption_replacements
-from ncm_train.data import STREAM_CORRUPTION, STREAM_UNIGRAM, TokenWindows, WindowPairs, generator_windows
+from ncm_train.data import (
+    STREAM_CORRUPTION,
+    STREAM_UNIGRAM,
+    TokenWindows,
+    WindowPairs,
+    generator_windows,
+    short_prompt_summary,
+    tokenizer_vocab,
+)
 from ncm_train.evaluation import continuation_metrics, generator_metrics
 from ncm_train.export import ema_text
 from ncm_train.generator_forward import GeneratorForward, chunked_generator_loss, level_layout
@@ -107,9 +115,19 @@ class GeneratorTrainer(Trainer):
         self.predicted_lengths = predicted_lengths(self.vqvae, self.model)
         self.positions_per_window = sum(self.predicted_lengths)
         window_length = int(self.vqvae.context_length)
-        # with continuation: pairs of a prompt window and the window after it (the successor is what is learnt)
-        self.train_windows = generator_windows(config, "train", window_length)
-        self.valid_windows = generator_windows(config, "valid", window_length)
+        # with continuation: pairs of a prompt window and the window after it (the successor is what is learnt); with
+        # continuation.short_prompt_fraction also short pairs (a file's first tokens as the prompt, padded and masked)
+        self.short_prompts = self.continuation and float(config.continuation.short_prompt_fraction) > 0
+        self.prefix_pad_token_id = int(config.model.prefix_pad_token_id) if self.short_prompts else None
+        vocab = None
+        if self.short_prompts and float(config.continuation.short_prompt_line_end) > 0:
+            vocab = tokenizer_vocab(config.tokenizer.path)  # read once for both splits
+        self.train_windows = generator_windows(config, "train", window_length, vocab=vocab)
+        self.valid_windows = generator_windows(config, "valid", window_length, vocab=vocab)
+        if self.short_prompts and self.processes.is_main:
+            for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
+                print(f"[generator] {split}: {pairs.full_count:,} full pairs, {pairs.short_count:,} short pairs "
+                      f"(prompts of {short_prompt_summary(pairs)})", flush=True)
         self.init_record: dict | None = None
         self.eos_token_id = int(config.data.eos_token_id)
         corruption = config.train.corruption
@@ -313,7 +331,11 @@ class GeneratorTrainer(Trainer):
         inputs, targets = make(self.vqvae, self.model, data, self.eos_token_id, self.rates, None, None, replacements,
                                prompts=prompts)
         with self.precision.autocast():
-            output = self.forward_model(inputs)
+            if self.short_prompts:
+                # every batch of a run with short prompts carries the mask (all False for full prompts): one graph
+                output = self.forward_model(inputs, prefix_pad_mask=prompts == self.prefix_pad_token_id)
+            else:
+                output = self.forward_model(inputs)
         # the hidden states (a `GeneratorForward` with the chunked loss) or the logits (the model itself; also
         # inside `eager_reference`, the eager model of `ncm-train benchmark --check-grads`)
         if self.loss_from_hidden:
@@ -339,7 +361,8 @@ class GeneratorTrainer(Trainer):
         if self.continuation:
             batch_size, max_windows = int(self.config.eval.batch_size), int(self.config.eval.max_windows)
             return continuation_metrics(self.vqvae, self.model, self.valid_windows, self.eos_token_id,
-                                        self.precision, batch_size, max_windows, codes=self.valid_codes)
+                                        self.precision, batch_size, max_windows, codes=self.valid_codes,
+                                        short_windows=max_windows if self.short_prompts else None)
         return generator_metrics(self.vqvae, self.model, self._validation_batches(), self.eos_token_id,
                                  self.precision, encoded=self.valid_codes is not None)
 
@@ -348,7 +371,9 @@ class GeneratorTrainer(Trainer):
         weights, on the same windows (`valid_cross_entropy_ema`, a second pass). For that pass the average is
         copied into the model and the model's own weights are put back afterwards, bit for bit
         (`WeightEma.swapped_into`). With continuation, the metrics of `continuation_metrics`; the averaged
-        weights add their cross-entropy (also after the first level) and their mismatched-prompt cross-entropy."""
+        weights add their cross-entropy (also after the first level) and their mismatched-prompt cross-entropy. With
+        short prompts (`continuation.short_prompt_fraction`) the `valid_short_*` metrics of the short validation pairs
+        follow, the averaged weights adding `valid_short_cross_entropy_ema` and its values by prompt length."""
         metrics = self._validation_metrics()
         if self.continuation:
             result = {f"valid_{name}": value for name, value in metrics.items() if name != "predicted_level_lengths"}
@@ -366,5 +391,9 @@ class GeneratorTrainer(Trainer):
             if self.continuation:
                 result["valid_cross_entropy_after_first_ema"] = averaged["cross_entropy_after_first"]
                 result["valid_mismatched_cross_entropy_ema"] = averaged["mismatched_cross_entropy"]
+            if self.short_prompts:
+                result["valid_short_cross_entropy_ema"] = averaged["short_cross_entropy"]
+                result["valid_short_cross_entropy_by_prompt_length_ema"] = \
+                    averaged["short_cross_entropy_by_prompt_length"]
         return result
 

@@ -1,10 +1,12 @@
 """Continuation: the window before as the generator's prefix, the next window as its output."""
 
 import copy
+import hashlib
 import json
 import os
 import pickle
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +21,7 @@ from conftest import CODEBOOK, EOS, LEVELS, PAD, VOCAB, WINDOW, generator_config
 from ncm_train.checkpoint import state_fingerprint
 from ncm_train.cli import main
 from ncm_train.codes_cache import encode_for_config
-from ncm_train.conditioning import generator_inputs, inputs_from_codes, prompt_prefix
+from ncm_train.conditioning import generator_inputs, inputs_from_codes, predicted_lengths, prompt_prefix
 from ncm_train.config import LEGACY_VALUES, finalize_config, with_defaults
 from ncm_train.continuation import (
     compare_tokens,
@@ -27,20 +29,36 @@ from ncm_train.continuation import (
     continue_prompt,
     edit_distance,
     evaluate_export,
+    heal_completion,
     load_runtime,
     prompt_seed,
+    prompt_window,
     read_prompts,
+    split_trailing_whitespace,
 )
-from ncm_train.data import TokenWindows, WindowPairs, WindowSpec, open_pairs
-from ncm_train.evaluation import continuation_metrics, mismatched_indices
-from ncm_train.export import ema_text, export
+from ncm_train.data import (
+    ShortPrompts,
+    TokenWindows,
+    WindowPairs,
+    WindowSpec,
+    generator_windows,
+    line_end_tables,
+    open_pairs,
+    short_prompt_stats,
+)
+from ncm_train.evaluation import continuation_metrics, mismatched_indices, prompt_length_buckets
+from ncm_train.export import SHORT_PROMPTS_KEY, ema_text, export
 from ncm_train.generator_forward import GeneratorForward, head_logits, hidden_states, level_layout
 from ncm_train.generator_trainer import GeneratorTrainer
+from ncm_train.losses import generator_loss, per_position_cross_entropy
 from ncm_train.tokenizer_trainer import TokenizerTrainer
 from ncm_train.upstream import encode_codes
 from ncm_train.weight_ema import CHECKPOINT_KEY as EMA_STATE_KEY
 
 FIRST_LEVEL_HEAD = ["lm_head_l0.log_inv_T", "lm_head_l0.proj.weight"]
+# the continuation block of a config that does not set it, and of a checkpoint from before the block
+CONTINUATION_OFF = {"enabled": False, "min_successor_tokens": None, "short_prompt_fraction": 0.0,
+                    "min_prompt_tokens": 16, "short_prompt_line_end": 0.9}
 
 
 def continuation_config(data, run_dir, tokenizer_path, min_successor=4, model=None, **train):
@@ -109,7 +127,7 @@ def test_pairs_sample_statelessly_like_windows_and_have_an_identity_of_their_own
 
 def test_the_config_gates_continuation(dataset, trained_tokenizer, tmp_path):
     config = generator_config(dataset, tmp_path, trained_tokenizer["path"])
-    assert config.continuation == {"enabled": False, "min_successor_tokens": None} and config.train.init_from is None
+    assert config.continuation == CONTINUATION_OFF and config.train.init_from is None
     raw = OmegaConf.to_container(config)
     raw["continuation"]["enabled"] = True
     with pytest.raises(ValueError, match="predict_level0: true"):
@@ -131,7 +149,7 @@ def test_the_config_gates_continuation(dataset, trained_tokenizer, tmp_path):
     # checkpoints of the code before continuation resume as continuation off
     assert LEGACY_VALUES["generator"]["continuation.enabled"] is False
     filled = with_defaults({"train": {"max_steps": 5}}, "generator")
-    assert filled["continuation"] == {"enabled": False, "min_successor_tokens": None}
+    assert filled["continuation"] == CONTINUATION_OFF
     assert filled["train"]["init_from"] is None
 
 
@@ -533,7 +551,8 @@ def test_the_tinystories_recipe_is_the_short_recipe_with_a_prompt_prefix():
     recipe = load_config(REPO_ROOT / "configs/tinystories/generator_continuation.yaml")
     ablation = load_config(REPO_ROOT / "configs/tinystories/generator_ablation.yaml")
     assert (recipe.train.max_steps, recipe.train.global_batch_size) == (10000, 1024)
-    assert recipe.continuation == {"enabled": True, "min_successor_tokens": 32}
+    # full prompts only: TinyStories has no short prompts to serve (its stories are told from their start)
+    assert recipe.continuation == {**CONTINUATION_OFF, "enabled": True, "min_successor_tokens": 32}
     assert (recipe.model.prefix_len, recipe.model.predict_level0, recipe.model.context_length) == (128, True, 256)
     assert recipe.train.init_from == "runs/tinystories/generator"
     assert recipe.export_eval == {}  # Gen. PPL samples unconditionally: not for a continuation model
@@ -1197,3 +1216,625 @@ def test_the_continuation_batch_is_prompts_successors_and_corruption_all_pinned_
     finally:
         prefetcher.close()
     assert pinned[:3] == [(8, WINDOW), (8, WINDOW), (8, sum(LEVELS[:-1]))] and moved[:3] == [True, True, True]
+
+
+# --- short prompts: a file's first tokens as a padded prompt (continuation.short_prompt_fraction) ---------------------
+
+
+def short_prompts(fraction=0.5, min_tokens=3, line_end=0.0, tables=(None, None)):
+    return ShortPrompts(fraction, min_tokens, line_end, PAD, *tables)
+
+
+def short_config(data, run_dir, tokenizer_path, fraction=0.5, min_prompt=4, line_end=0.9, **train):
+    """`continuation_config` with short prompts (the test window is 16 tokens: prompts of 4..15)."""
+    config = OmegaConf.to_container(continuation_config(data, run_dir, tokenizer_path, **train))
+    config["continuation"].update(short_prompt_fraction=fraction, min_prompt_tokens=min_prompt,
+                                  short_prompt_line_end=line_end)
+    return finalize_config(config)
+
+
+def test_short_pairs_are_a_files_first_tokens_padded_and_the_window_after_them():
+    tokens, offsets = stories(10, 40, 20, 5, 52)
+    full = WindowPairs(tokens, offsets, 8, min_successor_tokens=3, pad_token_id=PAD)
+    pairs = WindowPairs(tokens, offsets, 8, min_successor_tokens=3, pad_token_id=PAD, short_prompts=short_prompts())
+    # the full pairs come first, exactly as without short prompts, and stay the evaluation set
+    everything = np.arange(len(full))
+    assert pairs.full_count == len(full) and full.short_count == 0
+    assert np.array_equal(pairs.prompts(everything), full.prompts(everything))
+    assert np.array_equal(pairs.get(everything), full.get(everything))
+    assert np.array_equal(pairs.evaluation_indices(), full.evaluation_indices())
+    assert (pairs.prompt_lengths(everything) == 8).all() and len(full.short_evaluation_indices()) == 0
+    # one short pair per story with room for 3 prompt tokens and 3 successor tokens: not the 5-token story
+    short = pairs.short_evaluation_indices()
+    assert len(pairs) == len(full) + 4 and pairs.short_count == 4
+    assert short.tolist() == list(range(len(full), len(full) + 4)) and pairs.short_evaluation_indices(2).tolist() == \
+        short[:2].tolist()
+    assert pairs.stories(short).tolist() == [0, 1, 2, 4]
+    story_lengths = np.diff(offsets)[[0, 1, 2, 4]]
+    used = pairs.prompt_lengths(short)
+    assert ((used >= 3) & (used <= np.minimum(7, story_lengths - 3))).all()
+    for index, story, count, length in zip(short, [0, 1, 2, 4], used, story_lengths, strict=True):
+        first, real = offsets[story], min(8, length - count)
+        prompt, successor = pairs.prompts([index])[0], pairs.get([index])[0]
+        assert prompt[:count].tolist() == tokens[first : first + count].tolist() and (prompt[count:] == PAD).all()
+        assert successor[:real].tolist() == tokens[first + count : first + count + real].tolist()
+        assert (successor[real:] == PAD).all() and pairs.successor_lengths([index]).tolist() == [real]
+        assert EOS not in prompt.tolist()  # the prompt never reaches the end of its file
+    with pytest.raises(ValueError, match="must be below the window length"):
+        WindowPairs(tokens, offsets, 8, min_successor_tokens=3, pad_token_id=PAD, short_prompts=short_prompts(
+            min_tokens=8))
+    with pytest.raises(ValueError, match="prompt of one window"):
+        WindowPairs(tokens, offsets, 8, prompt_windows=2, short_prompts=short_prompts())
+    with pytest.raises(ValueError, match="line-end tables"):
+        short_prompts(line_end=0.5)
+
+
+# a line-end vocabulary: which tokens start a line (whitespace from a line break) and which end clean
+LINE_VOCAB = {EOS: b"<|endoftext|>", PAD: b"<|pad|>", 2: b"\n", 3: b"\n  ", 4: b"def", 5: b"x ", 6: b" \n",
+              7: b"\n\n ", 8: b"\nx", 9: b")"}
+
+
+def test_the_line_end_tables_follow_the_held_back_whitespace_rule():
+    breaks, clean = line_end_tables(LINE_VOCAB)
+    assert len(breaks) == len(clean) == 11 and not breaks[10] and not clean[10]  # an id past the vocabulary: no
+    assert [i for i in range(10) if breaks[i]] == [2, 3, 7]  # whitespace starting with a line break
+    assert [i for i in range(2, 10) if clean[i]] == [4, 8, 9]  # no trailing whitespace
+
+
+def test_short_prompts_are_cut_at_a_line_end_when_the_file_has_one():
+    tables = line_end_tables(LINE_VOCAB)
+    # one story told 300 times: line ends (a clean token, then a line break) at 3 and 9; 6 has " \\n" after "x "
+    story = [4, 9, 4, 3, 4, 5, 6, 4, 9, 2, 4, 9, 4, 9, 4, 9, 4, 9, 9, EOS]
+    tokens = np.asarray(story * 300, dtype=np.uint16)
+    offsets = np.arange(301) * len(story)
+    ends = {3, 9}
+    cuts = {}
+    for line_end in (1.0, 0.5, 0.0):
+        pairs = WindowPairs(tokens, offsets, 16, min_successor_tokens=4, pad_token_id=PAD,
+                            short_prompts=short_prompts(line_end=line_end, tables=tables))
+        used = pairs.prompt_lengths(pairs.short_evaluation_indices())
+        assert ((used >= 3) & (used <= 15)).all()
+        cuts[line_end] = used
+        stats = short_prompt_stats(pairs)
+        assert stats["count"] == 300
+        assert stats["line_end_share"] == pytest.approx(np.isin(used, list(ends)).mean())
+    assert set(cuts[1.0].tolist()) == ends  # every line end of the range is drawn, nothing else
+    assert set(cuts[0.0].tolist()) == set(range(3, 16))  # anywhere in the range
+    assert 0.5 < np.isin(cuts[0.5], list(ends)).mean() < 0.75  # half at line ends, the rest anywhere (2 of 13 ends)
+    # a file without a line end in the range is cut anywhere
+    plain = np.asarray(([4, 9] * 10 + [EOS]) * 50, dtype=np.uint16)
+    pairs = WindowPairs(plain, np.arange(51) * 21, 16, min_successor_tokens=4, pad_token_id=PAD,
+                        short_prompts=short_prompts(line_end=1.0, tables=tables))
+    assert len(set(pairs.prompt_lengths(pairs.short_evaluation_indices()).tolist())) > 5
+    assert short_prompt_stats(pairs)["line_end_share"] == 0.0
+    # the cuts are fixed: the same stream gives the same pairs
+    again = WindowPairs(tokens, offsets, 16, min_successor_tokens=4, pad_token_id=PAD,
+                        short_prompts=short_prompts(line_end=1.0, tables=tables))
+    assert np.array_equal(again.prompt_lengths(again.short_evaluation_indices()), cuts[1.0])
+    # and fixed across code versions (the validation short pairs of every run, `data.SHORT_PROMPT_SEED`): any change
+    # to how the cuts are drawn must be deliberate and change these (computed with the code that introduced them)
+    def digest(used):
+        return hashlib.sha256(np.asarray(used, dtype=np.int64).tobytes()).hexdigest()
+
+    assert cuts[0.5][:12].tolist() == [9, 3, 3, 9, 14, 3, 10, 5, 3, 6, 10, 9]
+    assert digest(cuts[0.5]) == "54c3bf7d3866ae86782d666cacc81c3baae8fbb5edafcebfaf0fdf3e1977dcbc"
+    assert cuts[0.0][:12].tolist() == [9, 5, 3, 10, 14, 4, 10, 5, 3, 6, 10, 15]
+    assert digest(cuts[0.0]) == "aef93e162b5215be51bb027f74224acbdf06f7657fb6e845067c4e3657af3d9f"
+    odd = WindowPairs(tokens[: 299 * len(story)], offsets[:300], 16, min_successor_tokens=4, pad_token_id=PAD,
+                      short_prompts=short_prompts(tables=tables))  # 299 files: the seed takes no count either
+    assert digest(odd.prompt_lengths(odd.short_evaluation_indices())) == \
+        "7313648739b127b20cb35576d9740677dac536c373dcb3b4e47a8221c460bd60"
+    assert again.identity() == WindowPairs(tokens, offsets, 16, min_successor_tokens=4, pad_token_id=PAD,
+                                           short_prompts=short_prompts(line_end=1.0, tables=tables)).identity()
+    # other line ends (another vocabulary), the same settings: other cuts, another identity (a codes cache's key)
+    other = WindowPairs(tokens, offsets, 16, min_successor_tokens=4, pad_token_id=PAD, short_prompts=short_prompts(
+        line_end=1.0, tables=line_end_tables({**LINE_VOCAB, 3: b"x"})))
+    assert set(other.prompt_lengths(other.short_evaluation_indices()).tolist()) == {9}
+    assert other.identity()["count"] == again.identity()["count"]
+    assert other.identity()["starts_sha256"] != again.identity()["starts_sha256"]
+
+
+def test_short_pairs_are_drawn_at_their_share_statelessly_and_are_in_the_identity():
+    tokens, offsets = stories(*([40] * 50))
+    plain = WindowPairs(tokens, offsets, 8)
+    drawn = {}
+    for fraction in (0.0, 0.5, 1.0):
+        pairs = WindowPairs(tokens, offsets, 8, short_prompts=short_prompts(fraction))
+        assert pairs.full_count == len(plain) and pairs.short_count == 50
+        drawn[fraction] = pairs.sample_indices(3, 5, 1, 4000)
+        assert np.array_equal(drawn[fraction], pairs.sample_indices(3, 5, 1, 4000))  # stateless
+        assert not np.array_equal(drawn[fraction], pairs.sample_indices(3, 6, 1, 4000))
+        assert np.array_equal(pairs.sample(3, 5, 1, 16), pairs.get(pairs.sample_indices(3, 5, 1, 16)))
+    # share 0: the draws of pairs without short prompts, number for number
+    assert np.array_equal(drawn[0.0], plain.sample_indices(3, 5, 1, 4000))
+    assert 0.45 < (drawn[0.5] >= len(plain)).mean() < 0.55 and set(drawn[0.5][drawn[0.5] >= len(plain)]) == \
+        set(range(len(plain), len(plain) + 50))
+    assert (drawn[1.0] >= len(plain)).all()
+    # the identity (a codes cache's key): the short pairs are in it, their training share is not
+    half, fifth = (WindowPairs(tokens, offsets, 8, short_prompts=short_prompts(f)) for f in (0.5, 0.2))
+    assert half.identity() == fifth.identity() and half.identity()["count"] == len(plain) + 50
+    assert half.identity()["starts_sha256"] != plain.identity()["starts_sha256"]
+    longer = WindowPairs(tokens, offsets, 8, short_prompts=short_prompts(0.5, min_tokens=4))
+    assert longer.identity()["starts_sha256"] != half.identity()["starts_sha256"]
+
+
+def test_the_config_checks_the_short_prompt_keys(dataset, trained_tokenizer, tmp_path):
+    def build(**continuation):
+        raw = OmegaConf.to_container(continuation_config(dataset["data"], tmp_path, trained_tokenizer["path"]))
+        raw["continuation"].update(continuation)
+        return finalize_config(raw)
+
+    assert build().continuation.short_prompt_fraction == 0.0  # full prompts only unless asked
+    bad = (("short_prompt_fraction", 1.5, "at most 1"), ("short_prompt_fraction", -0.1, "at least 0"),
+           ("min_prompt_tokens", 0, "at least 1"), ("min_prompt_tokens", 2.5, "a whole number"),
+           ("short_prompt_line_end", 2, "at most 1"))
+    for key, value, message in bad:
+        with pytest.raises(ValueError, match=f"continuation.{key} must be {message}"):
+            build(**{key: value})
+    with pytest.raises(ValueError, match=r"min_prompt_tokens \(16\) must be below model.prefix_len \(16\)"):
+        build(short_prompt_fraction=0.5)
+    raw = OmegaConf.to_container(continuation_config(dataset["data"], tmp_path, trained_tokenizer["path"]))
+    raw["continuation"].update(short_prompt_fraction=0.5, min_prompt_tokens=4)
+    raw["model"]["prefix_pad_token_id"] = None
+    with pytest.raises(ValueError, match="needs model.prefix_pad_token_id"):
+        finalize_config(raw)
+    raw = OmegaConf.to_container(generator_config(dataset, tmp_path, trained_tokenizer["path"]))
+    raw["continuation"]["short_prompt_fraction"] = 0.5
+    with pytest.raises(ValueError, match="needs continuation.enabled"):
+        finalize_config(raw)
+    # checkpoints of the code before short prompts resume with none
+    assert LEGACY_VALUES["generator"]["continuation.short_prompt_fraction"] == 0.0
+
+
+@pytest.mark.parametrize("training", [True, False], ids=["train mode", "eval mode"])
+def test_the_training_forward_masks_a_short_prompts_padding_as_the_models_forward(model, training):
+    generator = model.model.train(training)
+    x = torch.randn(3, WINDOW + sum(LEVELS[1:]), generator.transformer.wte.in_features)
+    pad = torch.zeros(3, WINDOW, dtype=torch.bool)
+    pad[0, 5:], pad[1, 12:] = True, True  # prompts of 5, 12 and 16 tokens
+    torch.manual_seed(3)
+    expected = generator(x, prefix_pad_mask=pad)
+    torch.manual_seed(3)
+    assert torch.equal(head_logits(generator, hidden_states(generator, x, prefix_pad_mask=pad)), expected)
+    torch.manual_seed(3)
+    assert torch.equal(GeneratorForward(generator, torch.device("cpu"), conditional=True)(x, prefix_pad_mask=pad),
+                       expected)
+    generator.eval()
+    # what the padding positions hold does not matter once masked; it does without the mask
+    changed = x.clone()
+    changed[:, :WINDOW][pad] = torch.randn(int(pad.sum()), x.shape[-1])
+    level = GeneratorForward(generator, torch.device("cpu"), attention="level", conditional=True)
+    for forward in (generator, level):
+        assert torch.allclose(forward(changed, prefix_pad_mask=pad), forward(x, prefix_pad_mask=pad), atol=1e-6)
+    assert not torch.allclose(generator(changed), generator(x), atol=1e-3)
+    results = []
+    for layout in (None, level_layout(generator)):
+        generator.zero_grad(set_to_none=True)
+        hidden = hidden_states(generator, x, layout=layout, prefix_pad_mask=pad)
+        head_logits(generator, hidden).square().mean().backward()
+        results.append((hidden.detach(), {n: p.grad.clone() for n, p in generator.named_parameters()}))
+    assert torch.allclose(results[1][0], results[0][0], rtol=1e-5, atol=1e-6)
+    for name, grad in results[0][1].items():
+        assert torch.allclose(results[1][1][name], grad, rtol=1e-4, atol=1e-7), name
+    generator.zero_grad(set_to_none=True)
+
+
+def test_greedy_generation_with_a_short_prompt_is_what_training_teaches(dataset, trained_tokenizer, tmp_path):
+    """Upstream's generation pads and masks a short prompt (its `prefix_pad_token_id`); the training forward with the
+    mask makes the model pick the same codes again, level by level attention too. Without the mask it would not."""
+    trainer = GeneratorTrainer(short_config(dataset["data"], tmp_path, trained_tokenizer["path"], fraction=1.0))
+    generator, vqvae, pairs = trainer.model.eval(), trainer.vqvae, trainer.valid_windows
+    indices = pairs.short_evaluation_indices(8)
+    prompts = torch.from_numpy(pairs.prompts(indices))
+    assert (prompts == PAD).any(dim=1).all()
+    generated = generator.generate(None, prompts, temperature=0, top_k=0, top_p=1.0, use_kv_cache=False)
+    level = GeneratorForward(generator, torch.device("cpu"), attention="level", conditional=True)
+    with torch.no_grad():
+        inputs = inputs_from_codes(vqvae, generator, generated, EOS, prompts)
+        assert torch.equal(generator(inputs, prefix_pad_mask=prompts == PAD).argmax(dim=-1), generated)
+        assert torch.equal(level(inputs, prefix_pad_mask=prompts == PAD).argmax(dim=-1), generated)
+        # unmasked, the padding is read: other logits (the model training would teach is not the one sampled)
+        assert not torch.allclose(generator(inputs), generator(inputs, prefix_pad_mask=prompts == PAD), atol=1e-3)
+
+
+def test_a_run_with_short_prompts_trains_on_both_masked_and_reports_both(dataset, trained_tokenizer, tmp_path,
+                                                                         capsys):
+    config = short_config(dataset["data"], tmp_path, trained_tokenizer["path"], fraction=0.5)
+    config.eval.every_steps = 3
+    trainer = GeneratorTrainer(config)
+    out = capsys.readouterr().out
+    assert f"[generator] valid: {trainer.valid_windows.full_count:,} full pairs, " in out and "short pairs" in out
+    prompts, successors, replacements = trainer.host_batch(2, 1, 8)
+    indices = trainer.train_indices(2, 1, 8)
+    short = indices >= trainer.train_windows.full_count
+    assert short.any() and not short.all()
+    assert np.array_equal((prompts == PAD).any(dim=1).numpy(), short)  # a short prompt is padded, a full one not
+    assert torch.equal(prompts, torch.from_numpy(trainer.train_windows.prompts(indices)))
+    # the loss is the one of the forward with the prompts' padding masked
+    inputs, targets = generator_inputs(trainer.vqvae, trainer.model, successors, EOS, trainer.rates, None, None,
+                                       replacements, prompts=prompts)
+    torch.manual_seed(0)
+    loss, _ = trainer.micro_batch_loss((prompts, successors, replacements), 2, 1)
+    torch.manual_seed(0)
+    masked = generator_loss(trainer.model(inputs, prefix_pad_mask=prompts == PAD), targets, trainer.weights)[0]
+    torch.manual_seed(0)
+    unmasked = generator_loss(trainer.model(inputs), targets, trainer.weights)[0]
+    assert torch.equal(loss, masked) and not torch.equal(loss, unmasked)
+    trainer.fit()
+    evaluation = records(tmp_path, "eval")
+    assert len(evaluation) == 2
+    for record in evaluation:
+        assert record["valid_windows"] == 32 and record["valid_short_windows"] == 32
+        assert record["valid_short_cross_entropy"] > 0 and len(record["valid_short_cross_entropy_by_level"]) == 4
+        assert set(record["valid_short_cross_entropy_by_prompt_length"]) == {"1-15"}
+        assert record["valid_short_windows_by_prompt_length"] == {"1-15": 32}
+        assert record["valid_short_mismatched_cross_entropy"] > 0
+    # the short metrics are those of the fixed short validation pairs
+    direct = continuation_metrics(trainer.vqvae, trainer.model, trainer.valid_windows, EOS, trainer.precision, 16, 32,
+                                  short_windows=32)
+    assert direct["short_cross_entropy"] == pytest.approx(evaluation[-1]["valid_short_cross_entropy"], rel=1e-12)
+    assert direct["cross_entropy"] == pytest.approx(evaluation[-1]["valid_cross_entropy"], rel=1e-12)
+    # measured with the prompts' padding masked, as generation masks it
+    pairs, generator = trainer.valid_windows, trainer.model.eval()
+    short = pairs.short_evaluation_indices(32)
+    prompts = torch.from_numpy(pairs.prompts(short))
+    inputs, targets = generator_inputs(trainer.vqvae, generator, torch.from_numpy(pairs.get(short)), EOS,
+                                       prompts=prompts)
+    with torch.no_grad():
+        masked = per_position_cross_entropy(generator(inputs, prefix_pad_mask=prompts == PAD), targets).mean()
+        unmasked = per_position_cross_entropy(generator(inputs), targets).mean()
+    assert direct["short_cross_entropy"] == pytest.approx(float(masked), rel=1e-5)
+    assert direct["short_cross_entropy"] != pytest.approx(float(unmasked), rel=1e-5)
+
+
+def test_short_prompts_are_padded_and_masked_with_the_prompt_pad_id_not_the_data_pad_id(dataset, trained_tokenizer,
+                                                                                         tmp_path):
+    """model.prefix_pad_token_id and data.pad_token_id are distinct ids: the short prompts are padded with the
+    first and both the training loss and the evaluation mask by it; the second only pads successors."""
+    spare = VOCAB - 1  # an id of the test vocabulary taken out of the toy streams below
+    data = dict(dataset["data"])
+    for split in ("train", "valid"):
+        tokens = np.fromfile(data[f"{split}_bin"], dtype=np.uint16)
+        tokens[tokens == spare] = spare - 1
+        path = tmp_path / f"{split}.bin"
+        tokens.tofile(path)
+        data[f"{split}_bin"] = str(path)
+    raw = OmegaConf.to_container(short_config(data, tmp_path / "run", trained_tokenizer["path"], line_end=0.0))
+    raw["model"]["prefix_pad_token_id"] = spare
+    trainer = GeneratorTrainer(finalize_config(raw))
+    assert trainer.valid_windows.spec.pad_token_id == PAD != spare
+    # training: a short prompt is padded with the prompt pad id, and the loss masks the positions holding it
+    prompts, successors, replacements = trainer.host_batch(2, 1, 8)
+    short = trainer.train_indices(2, 1, 8) >= trainer.train_windows.full_count
+    assert short.any() and not (prompts == PAD).any()
+    assert np.array_equal((prompts == spare).any(dim=1).numpy(), short)
+    inputs, targets = generator_inputs(trainer.vqvae, trainer.model, successors, EOS, trainer.rates, None, None,
+                                       replacements, prompts=prompts)
+    torch.manual_seed(0)
+    loss, _ = trainer.micro_batch_loss((prompts, successors, replacements), 2, 1)
+    torch.manual_seed(0)
+    masked = generator_loss(trainer.model(inputs, prefix_pad_mask=prompts == spare), targets, trainer.weights)[0]
+    torch.manual_seed(0)
+    by_data_pad = generator_loss(trainer.model(inputs, prefix_pad_mask=prompts == PAD), targets, trainer.weights)[0]
+    assert torch.equal(loss, masked) and not torch.equal(loss, by_data_pad)
+    # evaluation: the short metrics are those of the forward masked by the prompt pad id
+    pairs, generator = trainer.valid_windows, trainer.model.eval()
+    direct = continuation_metrics(trainer.vqvae, generator, pairs, EOS, trainer.precision, 16, 32, short_windows=32)
+    indices = pairs.short_evaluation_indices(32)
+    prompts = torch.from_numpy(pairs.prompts(indices))
+    assert (prompts == spare).any(dim=1).all() and not (prompts == PAD).any()
+    inputs, targets = generator_inputs(trainer.vqvae, generator, torch.from_numpy(pairs.get(indices)), EOS,
+                                       prompts=prompts)
+    with torch.no_grad():
+        masked = per_position_cross_entropy(generator(inputs, prefix_pad_mask=prompts == spare), targets).mean()
+        by_data_pad = per_position_cross_entropy(generator(inputs, prefix_pad_mask=prompts == PAD), targets).mean()
+    assert direct["short_cross_entropy"] == pytest.approx(float(masked), rel=1e-5)
+    assert direct["short_cross_entropy"] != pytest.approx(float(by_data_pad), rel=1e-5)
+
+
+def test_short_prompt_metrics_are_bucketed_by_prompt_length():
+    assert prompt_length_buckets(128) == [(1, 15), (16, 31), (32, 63), (64, 95), (96, 127)]
+    assert prompt_length_buckets(16) == [(1, 15)] and prompt_length_buckets(40) == [(1, 15), (16, 31), (32, 39)]
+
+
+@pytest.mark.parametrize("options", [{}, {"level_attention": True}, {"loss_chunk_windows": 3}, {"ema": True}],
+                         ids=["default attention", "level attention", "chunked loss", "weight EMA"])
+def test_a_resumed_short_prompt_run_reproduces_the_uninterrupted_run(dataset, trained_tokenizer, tmp_path, options):
+    def make(run_dir, resume=False):
+        train = {key: value for key, value in options.items() if key != "ema"}
+        config = short_config(dataset["data"], run_dir, trained_tokenizer["path"], **train)
+        config.train.ema.enabled = bool(options.get("ema"))
+        config.eval.every_steps = 3
+        return GeneratorTrainer(config, resume=resume)
+
+    straight = make(tmp_path / "straight")
+    assert straight.config.train.prefetch_batches  # batches prepared ahead
+    assert straight.fit()["step"] == 6
+    first_half = make(tmp_path / "resumed")
+    interrupt_after(first_half, 3)
+    with pytest.raises(Interrupted):
+        first_half.fit()
+    resumed = make(tmp_path / "resumed", resume=True)
+    assert resumed.step == 3 and resumed.fit()["step"] == 6
+    assert_same_run(resumed, straight, tmp_path / "resumed", tmp_path / "straight")
+    a, b = run_records(tmp_path / "straight", "eval")[-1], run_records(tmp_path / "resumed", "eval")[-1]
+    assert a == b and "valid_short_cross_entropy" in a
+    assert ("valid_short_cross_entropy_ema" in a) == bool(options.get("ema"))
+
+
+def test_short_prompt_runs_prefetch_and_read_cached_codes_bit_for_bit_the_same(dataset, trained_tokenizer, tmp_path):
+    codes_dir = tmp_path / "codes"
+    config = short_config(dataset["data"], tmp_path / "unused", trained_tokenizer["path"])
+    results = encode_for_config(config, ("train", "valid"), out=codes_dir, device="cpu")
+    probe = GeneratorTrainer(config)
+    # the cache holds the successors of the short pairs too, after the full ones
+    assert [r["count"] for r in results] == [len(probe.train_windows), len(probe.valid_windows)]
+    assert probe.valid_windows.short_count > 0
+    runs = {}
+    for name, prefetch, cached in (("plain", False, False), ("prefetch", True, False), ("cached", True, True)):
+        config = short_config(dataset["data"], tmp_path / name, trained_tokenizer["path"], prefetch_batches=prefetch)
+        config.data.codes_dir = str(codes_dir) if cached else None
+        config.eval.every_steps = 3
+        trainer = GeneratorTrainer(config)
+        assert (trainer.valid_codes is not None) == cached
+        trainer.fit()
+        runs[name] = (run_records(tmp_path / name), run_records(tmp_path / name, "eval"),
+                      {key: value.clone() for key, value in trainer.model.state_dict().items()})
+    for name in ("prefetch", "cached"):
+        assert runs[name][0] == runs["plain"][0] and runs[name][1] == runs["plain"][1], name
+        assert all(torch.equal(value, runs[name][2][key]) for key, value in runs["plain"][2].items()), name
+    # codes of pairs without short prompts (or with other cuts) are never taken for these
+    full_codes = tmp_path / "full-codes"
+    encode_for_config(continuation_config(dataset["data"], tmp_path / "x", trained_tokenizer["path"]), ("train",),
+                      out=full_codes, device="cpu")
+    config = short_config(dataset["data"], tmp_path / "wrong", trained_tokenizer["path"])
+    config.data.codes_dir = str(full_codes)
+    with pytest.raises(ValueError, match="window count"):
+        GeneratorTrainer(config)
+
+
+def test_a_padded_prompt_gets_a_note_only_when_the_model_was_not_trained_on_it():
+    assert prompt_window([5] * 20, 16, PAD) == ([5] * 16, None)
+    prompt, note = prompt_window([5] * 6, 16, PAD)
+    assert prompt == [5] * 6 + [PAD] * 10 and "fewer than the 16 the model was trained with" in note
+    trained = {"fraction": 0.5, "min_prompt_tokens": 4, "line_end": 0.9}
+    assert prompt_window([5] * 6, 16, PAD, trained) == ([5] * 6 + [PAD] * 10, None)
+    assert prompt_window([5] * 4, 16, PAD, trained)[1] is None
+    prompt, note = prompt_window([5] * 3, 16, PAD, trained)
+    assert prompt == [5] * 3 + [PAD] * 13 and "fewer than the 4 of the shortest prompts" in note
+
+
+@pytest.fixture(scope="module")
+def short_export(dataset, trained_tokenizer, tmp_path_factory):
+    """A short-prompt run of 2 updates, exported."""
+    root = tmp_path_factory.mktemp("short")
+    config = short_config(dataset["data"], root / "run", trained_tokenizer["path"], max_steps=2)
+    GeneratorTrainer(config).fit()
+    export(root / "export", generator_run=root / "run")
+    return {"root": root, "config": config, "export": root / "export"}
+
+
+def test_the_export_of_a_short_prompt_run_records_them_for_continue(short_export, exported, dataset, capsys):
+    inference = torch.load(short_export["export"] / "generator.pt", weights_only=True)["inference"]
+    assert inference[SHORT_PROMPTS_KEY] == {"fraction": 0.5, "min_prompt_tokens": 4, "line_end": 0.9}
+    assert SHORT_PROMPTS_KEY not in torch.load(exported / "generator.pt", weights_only=True)["inference"]
+    # upstream's prompts in the export: full validation pairs, as without short prompts
+    prompts = pickle.loads((short_export["export"] / "prompts.pickle").read_bytes())
+    assert all(PAD not in prompt for prompt in prompts)
+    runtime = load_runtime(short_export["export"], device="cpu")
+    assert runtime.provenance["short_prompts"]["min_prompt_tokens"] == 4
+    assert "short_prompts" not in load_runtime(exported, device="cpu").provenance
+    text = runtime.decode(list(range(10, 16)), cut_at_eos=False)
+    result = continue_prompt(runtime, text, temperature=0)
+    assert result["prompt_tokens"] == 6 and result["note"] is None
+    assert "shortest prompts" in continue_prompt(runtime, text[:2], temperature=0)["note"]
+
+
+def test_continue_eval_measures_short_prompts_whatever_the_training_share(short_export, exported, toy):
+    result = evaluate_export(short_export["export"], short_export["config"], max_windows=8, greedy_windows=4,
+                             batch_size=8, device="cpu")
+    continuation = result["continuation"]
+    valid = open_pairs(short_export["config"].data, "valid", WINDOW, min_successor_tokens=4, prompt_pad_token_id=PAD)
+    assert result["pairs"] == len(valid) and result["short_pairs"] > 0  # the stories with 4 + 4 tokens
+    # the count of the short pairs alone (one per story with 4 + 4 tokens), not of all pairs
+    short_valid = generator_windows(short_export["config"], "valid", WINDOW, short_prompts=True)
+    assert result["short_pairs"] == short_valid.short_count != len(short_valid)
+    assert result["short_pairs"] == len(short_valid.short_evaluation_indices())
+    assert continuation["short_windows"] == 8 and continuation["short_windows_by_prompt_length"] == {"1-15": 8}
+    assert continuation["short_cross_entropy"] > 0 and continuation["windows"] == 8
+    # the same short pairs with a config that does not train them (share 0): the cuts do not depend on the share
+    raw = OmegaConf.to_container(short_export["config"])
+    raw["continuation"]["short_prompt_fraction"] = 0.0
+    same = evaluate_export(short_export["export"], finalize_config(raw), max_windows=8, greedy_windows=4,
+                           batch_size=8, device="cpu")
+    assert same["continuation"] == continuation
+    # a config whose short prompts cannot be cut (the default 16 tokens of a 16-token window) measures full ones only
+    plain = evaluate_export(exported, toy["config"], max_windows=8, greedy_windows=4, batch_size=8, device="cpu")
+    assert plain["short_pairs"].startswith("not measured") and "short_windows" not in plain["continuation"]
+
+
+@pytest.mark.parametrize("missing", ["file", "name"], ids=["vocabulary file gone", "no vocabulary named"])
+def test_continue_eval_without_the_bpe_vocabulary_measures_full_pairs_unless_short_prompts_are_trained(
+        short_export, tmp_path, monkeypatch, missing):
+    """A hand-assembled export without its BPE vocabulary: the short pairs' line-end cuts cannot be made. A config
+    that does not train short prompts measures the full pairs and says why; one that trains them stops."""
+    moved = tmp_path / "export"
+    shutil.copytree(short_export["export"], moved)
+    (moved / "bpe_vocab.pickle").unlink()
+    if missing == "name":
+        payload = torch.load(moved / "tokenizer.pt", weights_only=True)
+        del payload["inference"]["config"]["pre_tokenizer"]["vocab_file_path"]
+        torch.save(payload, moved / "tokenizer.pt")
+    monkeypatch.chdir(tmp_path)  # the recorded relative path (bpe_vocab.pickle) is not found from here either
+    raw = OmegaConf.to_container(short_export["config"])
+    raw["continuation"]["short_prompt_fraction"] = 0.0
+    settings = {"max_windows": 8, "greedy_windows": 4, "batch_size": 8, "device": "cpu"}
+    result = evaluate_export(moved, finalize_config(raw), **settings)
+    reference = evaluate_export(short_export["export"], finalize_config(raw), **settings)
+    assert result["short_pairs"].startswith("not measured") and "vocabulary" in result["short_pairs"]
+    assert result["pairs"] == reference["pairs"] and result["greedy"] == reference["greedy"]
+    assert result["continuation"] == {key: value for key, value in reference["continuation"].items()
+                                      if not key.startswith("short_")}
+    with pytest.raises(FileNotFoundError if missing == "file" else ValueError, match="vocabulary"):
+        evaluate_export(moved, short_export["config"], **settings)
+
+
+def test_continue_eval_refuses_a_config_whose_prompt_pad_id_is_not_the_exports(short_export):
+    raw = OmegaConf.to_container(short_export["config"])
+    raw["model"]["prefix_pad_token_id"] = PAD + 1
+    with pytest.raises(ValueError, match=f"prefix_pad_token_id \\({PAD + 1}\\) is not the one of .* \\({PAD}\\)"):
+        evaluate_export(short_export["export"], finalize_config(raw), max_windows=8, greedy_windows=4, batch_size=8,
+                        device="cpu")
+
+
+def test_the_short_prompt_metrics_are_those_of_the_masked_forward_bucket_by_bucket(dataset, trained_tokenizer,
+                                                                                   tmp_path, monkeypatch):
+    """Every short_* metric by hand from the masked forward: the mismatched pass masks its own prompts' padding, and
+    a prompt-length bucket is the per-position cross-entropy of exactly the pairs whose prompt length is in it
+    (finer buckets than the 16-token test window has, so that the prompts of 4..15 tokens fall in three)."""
+    buckets = [(1, 7), (8, 11), (12, 15)]
+    monkeypatch.setattr("ncm_train.evaluation.prompt_length_buckets", lambda width: buckets)
+    config = short_config(dataset["data"], tmp_path, trained_tokenizer["path"], line_end=0.0, max_steps=6)
+    trainer = GeneratorTrainer(config)
+    trainer.fit()
+    vqvae, generator, pairs = trainer.vqvae, trainer.model.eval(), trainer.valid_windows
+    direct = continuation_metrics(vqvae, generator, pairs, EOS, trainer.precision, 16, 32, short_windows=32)
+    short = pairs.short_evaluation_indices(32)
+    successors = torch.from_numpy(pairs.get(short))
+
+    def masked(prompt_indices):
+        prompts = torch.from_numpy(pairs.prompts(prompt_indices))
+        inputs, targets = generator_inputs(vqvae, generator, successors, EOS, prompts=prompts)
+        with torch.no_grad():
+            logits = generator(inputs, prefix_pad_mask=prompts == PAD)
+        return per_position_cross_entropy(logits, targets).double(), (logits.argmax(dim=-1) == targets).double()
+
+    loss, hits = masked(short)
+    mismatched, _ = masked(mismatched_indices(pairs, short))
+    lengths = predicted_lengths(vqvae, generator)
+    assert hits.sum() > 0  # accuracies that are not all 0
+    assert direct["short_cross_entropy"] == pytest.approx(float(loss.mean()), rel=1e-6)
+    assert direct["short_mismatched_cross_entropy"] == pytest.approx(float(mismatched.mean()), rel=1e-6)
+    assert direct["short_accuracy_by_level"] == pytest.approx(
+        [float(level.mean()) for level in hits.split(lengths, dim=1)], rel=1e-6)
+    assert direct["short_cross_entropy_by_level"] == pytest.approx(
+        [float(level.mean()) for level in loss.split(lengths, dim=1)], rel=1e-6)
+    assert direct["short_cross_entropy_by_level"] != pytest.approx(direct["cross_entropy_by_level"], rel=1e-6)
+    assert direct["short_cross_entropy_after_first"] == pytest.approx(float(loss[:, lengths[0]:].mean()), rel=1e-6)
+    prompt_lengths = pairs.prompt_lengths(short)
+    expected, counts = {}, {}
+    for low, high in buckets:
+        inside = torch.from_numpy((prompt_lengths >= low) & (prompt_lengths <= high))
+        if inside.any():
+            expected[f"{low}-{high}"], counts[f"{low}-{high}"] = float(loss[inside].mean()), int(inside.sum())
+    assert len(counts) >= 2 and sum(counts.values()) == 32
+    assert direct["short_windows_by_prompt_length"] == counts
+    assert direct["short_cross_entropy_by_prompt_length"] == pytest.approx(expected, rel=1e-6)
+    # the buckets' values are the count-weighted parts of the short cross-entropy
+    by_length = direct["short_cross_entropy_by_prompt_length"]
+    assert sum(by_length[label] * count for label, count in counts.items()) / 32 == \
+        pytest.approx(direct["short_cross_entropy"], rel=1e-6)
+
+
+def test_the_short_prompt_metrics_of_a_weight_ema_are_those_of_the_averaged_weights(dataset, trained_tokenizer,
+                                                                                    tmp_path):
+    config = short_config(dataset["data"], tmp_path, trained_tokenizer["path"])
+    config.train.ema.enabled = True
+    trainer = GeneratorTrainer(config)
+    trainer.fit()
+    result = trainer.evaluate()
+    batch_size, max_windows = int(trainer.config.eval.batch_size), int(trainer.config.eval.max_windows)
+    with trainer.weight_ema.swapped_into(trainer.model):
+        by_hand = continuation_metrics(trainer.vqvae, trainer.model, trainer.valid_windows, EOS, trainer.precision,
+                                       batch_size, max_windows, short_windows=max_windows)
+    assert result["valid_short_cross_entropy_ema"] == by_hand["short_cross_entropy"]
+    assert result["valid_short_cross_entropy_ema"] != result["valid_short_cross_entropy"]
+    assert result["valid_short_cross_entropy_by_prompt_length_ema"] == by_hand["short_cross_entropy_by_prompt_length"]
+    assert result["valid_short_cross_entropy_by_prompt_length_ema"] != \
+        result["valid_short_cross_entropy_by_prompt_length"]
+
+
+# A 6-update continuation run with a weight EMA (decay 0.9) and evaluations at 3 and 6, computed with the code of
+# e57c7fc (before short prompts) on macOS arm64, CPU, torch 2.15.0.
+BEFORE_SHORT_PROMPTS = {
+    "machine": ("darwin", "arm64", "2.15.0"),
+    "tokenizer": "7877227667d963f430ca5b452d1f281a59f0113989af19e601b97c91ed9afafa",
+    "losses": [2.81764554977417, 2.7916064262390137, 2.753826141357422, 2.7097370624542236, 2.690676212310791,
+               2.673908233642578],
+    "grad_norms": [0.3936848044395447, 0.3889150619506836, 0.3885299563407898, 0.4016864001750946,
+                   0.3969600200653076, 0.40393006801605225],
+    "valid_cross_entropy": [2.7021497323595245, 2.660577186222734],
+    "valid_cross_entropy_ema": [2.7170394330189147, 2.666014424685774],
+    "valid_mismatched_cross_entropy": [2.7021593677586524, 2.6605915529974578],
+    "weights": "8d456276cae1f8b6c154e398d10ba53ae02703042129da23688ea0bf6c5a2d2f",
+}
+
+
+def test_short_prompts_off_keeps_the_continuation_runs_of_before(dataset, trained_tokenizer, tmp_path):
+    config = ema_continuation_config(dataset, tmp_path, trained_tokenizer["path"])
+    config.train.ema.decay = 0.9
+    trainer = GeneratorTrainer(config)
+    assert trainer.train_windows.short_count == 0 and trainer.valid_windows.short_count == 0
+    trainer.fit()
+    if (sys.platform, platform.machine(), torch.__version__) != BEFORE_SHORT_PROMPTS["machine"]:
+        pytest.skip(f"the numbers from before short prompts were computed on {BEFORE_SHORT_PROMPTS['machine']}")
+    tokenizer = torch.load(trained_tokenizer["path"], weights_only=True)["model"]
+    assert state_fingerprint(tokenizer) == BEFORE_SHORT_PROMPTS["tokenizer"]  # the same input as then
+    train, evaluation = records(tmp_path), records(tmp_path, "eval")
+    assert [r["loss"] for r in train] == BEFORE_SHORT_PROMPTS["losses"]
+    assert [r["grad_norm"] for r in train] == BEFORE_SHORT_PROMPTS["grad_norms"]
+    for key in ("valid_cross_entropy", "valid_cross_entropy_ema", "valid_mismatched_cross_entropy"):
+        assert [r[key] for r in evaluation] == BEFORE_SHORT_PROMPTS[key], key
+    assert not any(key.startswith("valid_short") for record in evaluation for key in record)
+    assert state_fingerprint(trainer.model.state_dict()) == BEFORE_SHORT_PROMPTS["weights"]
+
+
+def bpe_tokenizer(merges):
+    """Upstream's BPE tokenizer over single bytes (ids 2..257) and `merges` (pairs of byte strings, in order)."""
+    from tokenization.bpe_tokenizer import BPETokenizer
+
+    vocab = {EOS: b"<|endoftext|>", PAD: b"<|pad|>", **{2 + byte: bytes([byte]) for byte in range(256)}}
+    for first, second in merges:
+        vocab[len(vocab)] = first + second
+    special = {"eos_token": "<|endoftext|>", "pad_token": "<|pad|>"}
+    return BPETokenizer(vocab, list(merges), special), vocab
+
+
+def test_a_short_prompt_ends_as_a_prompts_file_prompt_does_with_its_line_break_held_back():
+    """A short training prompt cut at a line end is what `continue --prompts-jsonl` gives the model for a prompt that
+    ends at that line (its trailing line break held back), and the successor starts with that line break, which
+    `heal_completion` takes off the model's text."""
+    tokenizer, vocab = bpe_tokenizer([(b"\n", b" "), (b"\n ", b" "), (b"d", b"e"), (b"de", b"f"), (b" ", b" "),
+                                      (b"\n", b"\n"), (b"e", b"n"), (b"en", b"d")])
+    more = "\ndef sub(x, y)\n  x - y\nend\n" * 2  # files longer than a window and 4 tokens: full pairs too
+    files = ["# Add two numbers.\n# add(1, 2) is 3\ndef add(x, y)\n  x + y\nend\n" + more,
+             "def name(a)\n  return a * 2\nend\n\ndef other\n  nil\nend\n" + more,
+             "# frozen\nclass Box\n  def size\n    @size\n  end\nend\n" + more]
+    ids = [tokenizer.encode(text) + [EOS] for text in files]
+    tokens = np.asarray([token for file in ids for token in file] * 40, dtype=np.uint16)
+    offsets = np.concatenate([[0], np.cumsum([len(file) for file in ids] * 40)])
+    pairs = WindowPairs(tokens, offsets, 64, min_successor_tokens=4, pad_token_id=PAD,
+                        short_prompts=short_prompts(min_tokens=4, line_end=1.0, tables=line_end_tables(vocab)))
+    short = pairs.short_evaluation_indices()
+    assert short_prompt_stats(pairs)["line_end_share"] == 1.0
+    cut_lines = set()
+    for index in short:
+        count = int(pairs.prompt_lengths([index])[0])
+        prompt_ids = pairs.prompts([index])[0][:count].tolist()
+        successor = pairs.get([index])[0][: pairs.successor_lengths([index])[0]].tolist()
+        prompt_text = tokenizer.decode(prompt_ids)
+        # the prompt as a prompts file holds it: up to the end of its line, with the line break
+        stripped, suffix = split_trailing_whitespace(prompt_text + "\n")
+        assert (stripped, suffix) == (prompt_text, "\n")
+        assert tokenizer.encode(stripped) == prompt_ids  # what the batch mode gives the model
+        written = tokenizer.decode(successor)
+        healed, aligned = heal_completion(written, suffix)
+        assert aligned and stripped + suffix + healed == prompt_text + written
+        cut_lines.add(prompt_text.rsplit("\n", 1)[-1])
+    assert "def add(x, y)" in cut_lines and len(cut_lines) > 3  # the cuts land on many lines, def lines among them
+    # and the other way round: a MultiPL-E-like prompt ends at such a cut of its file
+    prompt = "# Add two numbers.\n# add(1, 2) is 3\ndef add(x, y)\n"
+    stripped, suffix = split_trailing_whitespace(prompt)
+    head, whole = tokenizer.encode(stripped), tokenizer.encode(files[0])
+    breaks, clean = line_end_tables(vocab)
+    assert whole[: len(head)] == head and breaks[whole[len(head)]] and clean[head[-1]]

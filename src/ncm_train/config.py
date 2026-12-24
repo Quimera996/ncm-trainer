@@ -115,6 +115,11 @@ continuation:
   enabled: false        # true: the prefix is the window before (the prompt), the generator writes the next one
   min_successor_tokens: null  # tokens of the story the next window must hold (its end token counts); null = a
                               # full window; fewer than the window length are filled with data.pad_token_id
+  short_prompt_fraction: 0.0  # share of training pairs with a short prompt: a file's first L tokens (L below the
+                              # window), padded with model.prefix_pad_token_id and masked; 0 = full prompts only
+  min_prompt_tokens: 16       # least L of a short prompt
+  short_prompt_line_end: 0.9  # probability of cutting a short prompt at a line end (as `continue --prompts-jsonl`
+                              # cuts a prompt), when the file has one; else anywhere. Reads the tokenizer's BPE vocab
 train:
   init_from: null            # a generator run, checkpoint or export to start from (fresh starts only)
   init_from_weights: null    # which of its weights: null = its weight EMA when it has one, else its raw weights;
@@ -289,6 +294,10 @@ LEGACY_VALUES = {
         "train.init_from_weights": None,
         "continuation.enabled": False,
         "continuation.min_successor_tokens": None,
+        # no short prompts before continuation.short_prompt_fraction; with it 0 the other two keys do nothing
+        "continuation.short_prompt_fraction": 0.0,
+        "continuation.min_prompt_tokens": 16,
+        "continuation.short_prompt_line_end": 0.9,
     },
 }
 # Keys whose absence changes nothing whatever their default is: filled with today's default.
@@ -523,8 +532,22 @@ def _validate_continuation(config: DictConfig) -> None:
     if not isinstance(enabled, bool):
         raise ValueError(f"continuation.enabled must be true or false, got {enabled!r}")
     _number(config, "continuation.min_successor_tokens", minimum=1, whole=True, optional=True)
+    _number(config, "continuation.short_prompt_fraction", minimum=0, maximum=1)
+    _number(config, "continuation.min_prompt_tokens", minimum=1, whole=True)
+    _number(config, "continuation.short_prompt_line_end", minimum=0, maximum=1)
+    short = float(config.continuation.short_prompt_fraction) > 0
     if not enabled:
+        if short:
+            raise ValueError("continuation.short_prompt_fraction needs continuation.enabled: true (short prompts are "
+                             "prompts of continuation pairs)")
         return
+    if short and OmegaConf.select(config, "model.prefix_pad_token_id") is None:
+        raise ValueError("continuation.short_prompt_fraction needs model.prefix_pad_token_id: short prompts are padded "
+                         "with it, and generation masks the prompt positions holding it")
+    if short and int(config.continuation.min_prompt_tokens) >= int(OmegaConf.select(config, "model.prefix_len")):
+        raise ValueError(f"continuation.min_prompt_tokens ({config.continuation.min_prompt_tokens}) must be below "
+                         f"model.prefix_len ({OmegaConf.select(config, 'model.prefix_len')}): a short prompt is "
+                         f"shorter than the window")
     if config.data.window.mode != "story_start":
         raise ValueError(f"continuation needs data.window.mode story_start (pairs of windows of one story), got "
                          f"{config.data.window.mode!r}")

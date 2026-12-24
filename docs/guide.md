@@ -93,6 +93,20 @@ upstream `generate()` and `generate.py` load the export unchanged.
   of the same story and holds at least `continuation.min_successor_tokens` of its tokens (the rest
   pad). The recipe takes 32: 2,292,261 training pairs. Stories come from `data.*_offsets` (story
   starts) or from their end tokens. Pairs never cross a story end.
+- **Short prompts.** `continuation.short_prompt_fraction` (default 0: full prompts only, as before)
+  is the share of training pairs whose prompt is a file's first L tokens, `continuation.min_prompt_tokens`
+  (16) <= L <= 127, padded at the end with `model.prefix_pad_token_id` and masked, as `continue` pads
+  a short prompt. The window after them is the successor (same `min_successor_tokens`, never past the
+  file's end). With probability `continuation.short_prompt_line_end` (0.9) L is a line end: the
+  prompt ends clean and the successor starts with a line-break token (`"\n  "`), which is what
+  `--prompts-jsonl` gives the model once it holds back a prompt's final line break. The cut of each
+  file is fixed (one short pair per file, the same in every run), so a codes cache holds the short
+  successors too (`encode-codes` with the same config) and the validation short pairs are the same
+  for every run. Line ends come from the tokenizer's BPE vocabulary, read beside `tokenizer.path`.
+  Evaluation adds `valid_short_cross_entropy` (and `_by_level`, `_after_first`, mismatched, `_ema`)
+  and `valid_short_cross_entropy_by_prompt_length` (1-15, 16-31, 32-63, 64-95, 96-127 tokens) on
+  the first `eval.max_windows` short pairs. No mid-file short prompts: a real short prompt is a whole
+  text, so its first token is a file start; prompts that start mid-file are the full pairs.
 - **`train.init_from`**: a run, checkpoint or export to start from (fresh starts only). Same
   architecture except `prefix_len`, `predict_level0`, `context_length`; only the first level's head
   is new. `train.init_from_weights`: null takes a run's EMA when it has one, else its raw weights; an
@@ -108,7 +122,9 @@ upstream `generate()` and `generate.py` load the export unchanged.
   2..K (not comparable with an unconditional run: other windows); `valid_mismatched_cross_entropy`
   gives each window the prompt of another story (equal = the prompt is not used).
   `ncm-train continue-eval --baseline <unconditional export>` scores both models on the same windows
-  and records each file's `weights` and `weights_ema`.
+  and records each file's `weights` and `weights_ema`. It also scores the config's short pairs
+  (`short_*`, by prompt length) whatever `short_prompt_fraction` says, so a model trained on full
+  prompts only gets measured on short ones too.
 - **Batch 16.** 768 positions per sequence: batch 32 does not fit 12 GB. The machine files set 32,
   so pass `train.batch_size=16`. Estimate (not measured): about 78 pairs/s on the 4070, 36 h for
   the recipe; about 8 h on an H100.
@@ -126,8 +142,10 @@ upstream `generate()` and `generate.py` load the export unchanged.
 `--out` of a single prompt and the batch summary record `checkpoint_dir`, `weights` (`ema`, `raw`, or
 `not recorded` for an export that does not say) and `weights_ema`.
 
-A prompt shorter than 128 tokens is padded at the end (upstream masks those positions). The model was
-trained on full prompts only, so expect worse results there; the summary counts them.
+A prompt shorter than 128 tokens is padded at the end (upstream masks those positions). A model trained
+with full prompts only never saw that, so expect worse results there; the summary counts them. A model
+trained with short prompts records it in `generator.pt` (`inference.short_prompts`) and `continue` drops
+the warning from `min_prompt_tokens` up.
 `ncm-train generate` and `ncm-train check` refuse a continuation export (`predict_level0` and a prompt of
 exactly one tokenizer window) and name the command to use; other conditional exports (XSum, Sudoku, and
 WMT14, whose 96-token source is longer than its 64-token window) get the refusals they always got, and

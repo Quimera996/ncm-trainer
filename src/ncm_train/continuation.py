@@ -84,8 +84,9 @@ def load_runtime(checkpoint_dir: str | Path, device: str = "auto", precision: st
 def export_provenance(checkpoint_dir: Path, config) -> dict:
     """Which export the samples come from: its directory and which weights its `generator.pt` holds (`inference.
     weights`, `ema` or `raw`, as `ncm-train export` writes it; 'not recorded' in an export that does not say, as the
-    official files) with the EMA's record. Read memory-mapped: only the `inference` block is touched."""
-    from ncm_train.export import WEIGHTS_EMA_KEY, WEIGHTS_KEY
+    official files) with the EMA's record, and for a model trained with short prompts their record (`short_prompts`,
+    absent otherwise). Read memory-mapped: only the `inference` block is touched."""
+    from ncm_train.export import SHORT_PROMPTS_KEY, WEIGHTS_EMA_KEY, WEIGHTS_KEY
 
     path = checkpoint_dir / config.checkpoints.generator
     try:
@@ -93,18 +94,30 @@ def export_provenance(checkpoint_dir: Path, config) -> dict:
     except RuntimeError:  # a file in torch's legacy (non-zip) format cannot be memory-mapped
         payload = torch.load(path, map_location="cpu", weights_only=True)
     inference = payload.get("inference") or {}
-    return {"checkpoint_dir": str(checkpoint_dir), "weights": inference.get(WEIGHTS_KEY) or "not recorded",
-            "weights_ema": inference.get(WEIGHTS_EMA_KEY)}
+    provenance = {"checkpoint_dir": str(checkpoint_dir), "weights": inference.get(WEIGHTS_KEY) or "not recorded",
+                  "weights_ema": inference.get(WEIGHTS_EMA_KEY)}
+    if inference.get(SHORT_PROMPTS_KEY) is not None:
+        provenance["short_prompts"] = dict(inference[SHORT_PROMPTS_KEY])
+    return provenance
 
 
-def prompt_window(ids: list[int], length: int, pad: int) -> tuple[list[int], str | None]:
-    """The prompt the model is given: the last `length` tokens, or all of them padded at the end with `pad` (with a
-    note: the model was trained on full prompt windows only)."""
+def prompt_window(ids: list[int], length: int, pad: int,
+                  short_prompts: dict | None = None) -> tuple[list[int], str | None]:
+    """The prompt the model is given: the last `length` tokens, or all of them padded at the end with `pad`. A note
+    comes with a padded prompt the model was not trained on: any, for a model trained on full prompt windows only;
+    one under `min_prompt_tokens` for a model trained with short prompts (`short_prompts`, the export's record)."""
     if len(ids) >= length:
         return list(ids[-length:]), None
-    note = (f"the prompt has {len(ids)} tokens, fewer than the {length} the model was trained with; it is padded "
-            f"at the end and the result may be worse")
-    return list(ids) + [pad] * (length - len(ids)), note
+    padded = list(ids) + [pad] * (length - len(ids))
+    if short_prompts is None:
+        note = (f"the prompt has {len(ids)} tokens, fewer than the {length} the model was trained with; it is padded "
+                f"at the end and the result may be worse")
+    elif len(ids) < int(short_prompts["min_prompt_tokens"]):
+        note = (f"the prompt has {len(ids)} tokens, fewer than the {short_prompts['min_prompt_tokens']} of the "
+                f"shortest prompts the model was trained with; it is padded at the end and the result may be worse")
+    else:
+        note = None
+    return padded, note
 
 
 def smallest_codebook(model) -> int:
@@ -176,7 +189,7 @@ def continue_prompt(runtime, text: str, samples: int = 1, windows: int = 1, seed
     length = int(runtime.config.model.prefix_len)
     sampling = _set_sampling(runtime, temperature, top_k, top_p)
     ids = runtime.tokenizer.pre_tokenizer.encode(text)
-    prompt, note = prompt_window(ids, length, runtime.pad)
+    prompt, note = prompt_window(ids, length, runtime.pad, getattr(runtime, "provenance", {}).get("short_prompts"))
     torch.manual_seed(seed)
     written = _sample_windows(runtime, prompt, samples, windows, batch_size)
     return {
@@ -253,9 +266,10 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
     the JSONL line `ncm-m2-eval passk` (and MultiPL-E's own format) reads: the completion is appended to the prompt
     exactly as given. The prompt's trailing whitespace (the "\\n" after a signature) is held back from the model
     and taken off the front of each sample's text (`split_trailing_whitespace`, `heal_completion`). A prompt
-    shorter than the window is padded at the end, as `continue_prompt` does (the model was trained on full prompt
-    windows only). Each prompt's samples are seeded with `prompt_seed(seed, name)`: the same seed, batch size and
-    device give the same completions (the batch size changes the samples).
+    shorter than the window is padded at the end, as `continue_prompt` does (and as `continuation.
+    short_prompt_fraction` trains short prompts, cut at a line end with that whitespace after the cut, so the
+    successor starts with it). Each prompt's samples are seeded with `prompt_seed(seed, name)`: the same seed,
+    batch size and device give the same completions (the batch size changes the samples).
 
     The sampling settings and every prompt are checked here, before the first record is asked for, so a bad
     setting or an empty prompt fails before any output is written."""
@@ -272,12 +286,12 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
     @torch.no_grad()
     def records() -> Iterator[dict]:
         for name, ids, suffix in encoded:
-            prompt, note = prompt_window(ids, length, runtime.pad)
+            prompt, _ = prompt_window(ids, length, runtime.pad)
             torch.manual_seed(prompt_seed(seed, name))
             written = _sample_windows(runtime, prompt, samples, windows, batch_size)
             healed = [heal_completion(runtime.decode(row), suffix) for row in written]
             yield {"name": name, "completions": [text for text, _ in healed], "prompt_tokens": len(ids),
-                   "padded": note is not None, "whitespace_mismatch": sum(not aligned for _, aligned in healed)}
+                   "padded": len(ids) < length, "whitespace_mismatch": sum(not aligned for _, aligned in healed)}
 
     return records()
 
@@ -331,7 +345,10 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
     """`ncm-train continue-eval`: the continuation metrics of an exported continuation model on the validation pairs
     of `config` (a continuation config: its data and pairing), with an unconditional export as `baseline`.
 
-    continuation     `evaluation.continuation_metrics` on the first `max_windows` pairs
+    continuation     `evaluation.continuation_metrics` on the first `max_windows` pairs, and on the first
+                     `max_windows` short pairs (`short_*`: a file's first tokens as a padded prompt, cut by the config's
+                     `continuation.min_prompt_tokens` and `short_prompt_line_end`, whatever its
+                     `short_prompt_fraction`), by prompt length too; the cuts are fixed (`data.SHORT_PROMPT_SEED`)
     baseline         the same successor windows under the unconditional generator: its cross-entropy of levels
                      2..K (compare `continuation.cross_entropy_after_first`) and of the first level under its
                      unigram (compare `continuation.cross_entropy_by_level[0]`)
@@ -342,7 +359,7 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
     from ncm_train.check import load_generator
     from ncm_train.checkpoint import load_checkpoint
     from ncm_train.conditioning import is_continuation_model, require_supported
-    from ncm_train.data import generator_windows
+    from ncm_train.data import generator_windows, tokenizer_vocab
     from ncm_train.evaluation import continuation_metrics, generator_metrics
     from ncm_train.export import FINGERPRINT_KEY, GENERATOR_FILE, TOKENIZER_FILE, WEIGHTS_EMA_KEY, WEIGHTS_KEY
     from ncm_train.generator_trainer import load_frozen_tokenizer
@@ -378,12 +395,33 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
             raise ValueError(f"--baseline {base_path} was trained on another tokenizer than {checkpoint_dir}'s")
         base, base_inference = load_generator(base_path.parent, vqvae, torch_device)
         require_supported(base)
-    pairs = generator_windows(config, "valid", int(vqvae.context_length))
+    # short pairs too, measured whatever the config's short_prompt_fraction (a model trained on full prompts only
+    # included), cut with the export's own BPE vocabulary; not without a prompt pad id to mask them by
+    prompt_pad = config.model.get("prefix_pad_token_id")
+    if prompt_pad is not None and model.prefix_pad_id != int(prompt_pad):
+        raise ValueError(f"the config's model.prefix_pad_token_id ({prompt_pad}) is not the one of {checkpoint_dir} "
+                         f"({model.prefix_pad_id}): short prompts would be padded with an id it does not mask")
+    short_note = None if prompt_pad is not None else "not measured: model.prefix_pad_token_id is not set"
+    try:
+        vocab = None
+        if short_note is None and float(config.continuation.short_prompt_line_end) > 0:
+            vocab = tokenizer_vocab(checkpoint_dir / TOKENIZER_FILE)
+        pairs = generator_windows(config, "valid", int(vqvae.context_length), short_prompts=short_note is None,
+                                  vocab=vocab)
+    except (ValueError, OSError) as error:
+        if short_note is not None or float(config.continuation.short_prompt_fraction) > 0:
+            raise
+        # a config that does not train short prompts may not allow them (e.g. min_prompt_tokens not below the
+        # window), or the export may lack the BPE vocabulary their line-end cuts need (a hand-assembled directory)
+        short_note = f"not measured: {error}"
+        pairs = generator_windows(config, "valid", int(vqvae.context_length), short_prompts=False)
     # which weights each file holds (`inference.weights`, as `continue` reports them) and the EMA's record
     result = {"checkpoint_dir": str(checkpoint_dir), "weights": inference.get(WEIGHTS_KEY) or "not recorded",
-              "weights_ema": inference.get(WEIGHTS_EMA_KEY), "pairs": len(pairs),
+              "weights_ema": inference.get(WEIGHTS_EMA_KEY), "pairs": pairs.full_count,
+              "short_pairs": short_note or pairs.short_count,
               "continuation": continuation_metrics(vqvae, model, pairs, int(config.data.eos_token_id), numbers,
-                                                   batch_size, max_windows)}
+                                                   batch_size, max_windows,
+                                                   short_windows=None if short_note else max_windows)}
     eos, first_length = int(config.data.eos_token_id), level_lengths(vqvae)[0]
     indices = pairs.evaluation_indices(max_windows)
     if base is not None:

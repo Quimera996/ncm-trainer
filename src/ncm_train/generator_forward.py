@@ -5,9 +5,10 @@ Upstream's `NextConceptTransformer.forward` runs the transformer and then every 
 the logits of all predicted levels at once, [batch, positions, codebook size]. `hidden_states` is that forward up to
 the last layer norm (the input of the heads), and `head_logits` the head loop after it: `head_logits(model,
 hidden_states(model, x))` is `model(x)`, the same operations in the same order (the tests compare them bit for
-bit). Only the setups the trainer supports (`require_supported`: no context encoder, no level-0 queries, no prefix
-padding) are reproduced: the unconditional one (a one-token prefix) and continuation (a prompt of `prefix_len`
-tokens as the prefix, the first level predicted from the prompt's last positions, upstream's `predict_level0`).
+bit). Only the setups the trainer supports (`require_supported`: no context encoder, no level-0 queries) are
+reproduced: the unconditional one (a one-token prefix) and continuation (a prompt of `prefix_len`
+tokens as the prefix, the first level predicted from the prompt's last positions, upstream's `predict_level0`;
+a short prompt's padding masked with `prefix_pad_mask`, as upstream's `forward` takes it).
 
 `GeneratorForward` is the module the trainer runs (and compiles) instead of the model when an option is on; the
 model's own forward (and with it evaluation, the export and upstream's scripts) is not touched.
@@ -75,24 +76,36 @@ def level_layout(model: torch.nn.Module) -> LevelLayout:
 
 
 def level_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, dropout_p: float,
-                    layout: LevelLayout) -> torch.Tensor:
+                    layout: LevelLayout, prefix_keep: torch.Tensor | None = None) -> torch.Tensor:
     """The masked attention of the default path (`F.scaled_dot_product_attention` with the dense mask), one segment
     at a time. The prefix attends to the prefix; level k's queries attend to the prefix and level k (with `causal`:
     to everything before the end of level k, a contiguous range), with no mask inside a segment: the softmax over a
     segment's keys is the softmax over the row's allowed keys, the masked ones having weight 0 in the dense path.
     The same dropout: each allowed attention weight is dropped with probability `dropout_p` and the kept ones scaled
     by 1 / (1 - dropout_p), as SDPA does to the whole row (the masked weights are 0 either way); only the random
-    numbers differ. Shapes are fixed by the layout, so `torch.compile` traces the loop once."""
+    numbers differ. Shapes are fixed by the layout, so `torch.compile` traces the loop once.
+
+    `prefix_keep` ([batch, 1, 1, prefix] bool, False at a short prompt's padding): the prefix keys every query may
+    attend to, as the dense path's prefix-padding bias (upstream's `_prefix_pad_bias`) allows them."""
     prefix = layout.prefix
     key_prefix, value_prefix = k[:, :, :prefix], v[:, :, :prefix]
-    outputs = [F.scaled_dot_product_attention(q[:, :, :prefix], key_prefix, value_prefix, dropout_p=dropout_p)]
+
+    def keep(width: int) -> torch.Tensor | None:
+        """The key mask of a segment whose keys are the prefix and `width` positions after it (all kept)."""
+        if prefix_keep is None:
+            return None
+        return F.pad(prefix_keep, (0, width), value=True)
+
+    outputs = [F.scaled_dot_product_attention(q[:, :, :prefix], key_prefix, value_prefix, attn_mask=keep(0),
+                                              dropout_p=dropout_p)]
     for start, end in layout.segments:
         if layout.causal:
             keys, values = k[:, :, :end], v[:, :, :end]
         else:
             keys = torch.cat([key_prefix, k[:, :, start:end]], dim=2)
             values = torch.cat([value_prefix, v[:, :, start:end]], dim=2)
-        outputs.append(F.scaled_dot_product_attention(q[:, :, start:end], keys, values, dropout_p=dropout_p))
+        outputs.append(F.scaled_dot_product_attention(q[:, :, start:end], keys, values,
+                                                      attn_mask=keep(keys.shape[2] - prefix), dropout_p=dropout_p))
     return torch.cat(outputs, dim=2)
 
 
@@ -143,13 +156,17 @@ def block_forward(block: torch.nn.Module, x: torch.Tensor, rope, rotary: Callabl
 
 
 def hidden_states(model: torch.nn.Module, x: torch.Tensor, block_mask=None,
-                  layout: LevelLayout | None = None) -> torch.Tensor:
+                  layout: LevelLayout | None = None, prefix_pad_mask: torch.Tensor | None = None) -> torch.Tensor:
     """The output of the generator's last layer norm at the predicted positions, [batch, positions, n_embd]:
     upstream's `forward` and `_run_stack` up to the heads. With `predict_level0` the first level's positions come
     first: the prompt's last positions, which upstream's `_level0_slice` reads (no prefix padding). With
     `block_mask` (a FlexAttention block mask of the same pattern, `flex_block_mask`) every block attends with
     FlexAttention, as upstream's `use_flex_attention` path does; with `layout` (`level_layout`) level by level
-    (`level_attention`); otherwise with the dense mask through SDPA, as upstream's default path."""
+    (`level_attention`); otherwise with the dense mask through SDPA, as upstream's default path.
+
+    `prefix_pad_mask` ([batch, prefix_len] bool, True at a short prompt's padding: `continuation.short_prompt_fraction`)
+    as upstream's `forward(x, prefix_pad_mask=...)` takes it and its generation builds it: no position attends to
+    the padding, and the first level is read from the prompt's last real positions (upstream's `_level0_slice`)."""
     prefix = model.prefix_len
     z_prefix = x[:, :prefix, :]
     x_target = x[:, prefix:, :]
@@ -164,9 +181,13 @@ def hidden_states(model: torch.nn.Module, x: torch.Tensor, block_mask=None,
         h += model.transformer.wle(model.lvl_1L)
     h = torch.cat([prefix_emb, h], dim=1)
     rope = (model.rope_cos, model.rope_sin) if model.use_rope else None
+    if prefix_pad_mask is not None and block_mask is not None:
+        raise NotImplementedError("prefix padding (short prompts) is not supported with FlexAttention")
     if layout is not None:
+        prefix_keep = None if prefix_pad_mask is None else ~prefix_pad_mask[:, None, None, :]
+
         def attend(q, k, v, dropout_p):
-            return level_attention(q, k, v, dropout_p, layout)
+            return level_attention(q, k, v, dropout_p, layout, prefix_keep)
 
         for block in model.transformer.blocks:
             h = block_forward(block, h, rope, layout.rotary, attend)
@@ -174,10 +195,15 @@ def hidden_states(model: torch.nn.Module, x: torch.Tensor, block_mask=None,
         for block in model.transformer.blocks:
             h = block(h, rope_cos_sin=rope, block_mask=block_mask)
     else:
+        attn_mask = model.attn_mask_for_masking
+        if prefix_pad_mask is not None:
+            attn_mask = attn_mask + model._prefix_pad_bias(prefix_pad_mask, h.shape[1], attn_mask.dtype, h.device)
         for block in model.transformer.blocks:
-            h = block(h, attn_mask=model.attn_mask_for_masking, rope_cos_sin=rope)
+            h = block(h, attn_mask=attn_mask, rope_cos_sin=rope)
     h = model.transformer.ln_f(h)
     if model.predict_level0:
+        if prefix_pad_mask is not None:
+            return torch.cat([model._level0_slice(h, prefix_pad_mask), h[:, prefix:, :]], dim=1)
         first = int(model.levels[0])
         return torch.cat([h[:, prefix - first : prefix, :], h[:, prefix:, :]], dim=1)
     return h[:, prefix:, :]
@@ -259,6 +285,6 @@ class GeneratorForward(torch.nn.Module):
         self.block_mask = flex_block_mask(model, device) if attention == "flex" else None
         self.layout = level_layout(model) if attention == "level" else None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        hidden = hidden_states(self.model, x, self.block_mask, self.layout)
+    def forward(self, x: torch.Tensor, prefix_pad_mask: torch.Tensor | None = None) -> torch.Tensor:
+        hidden = hidden_states(self.model, x, self.block_mask, self.layout, prefix_pad_mask)
         return hidden if self.return_hidden else head_logits(self.model, hidden)

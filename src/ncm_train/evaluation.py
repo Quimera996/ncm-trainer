@@ -252,9 +252,55 @@ def mismatched_indices(pairs, indices: np.ndarray) -> np.ndarray:
     return others
 
 
+def prompt_length_buckets(width: int) -> list[tuple[int, int]]:
+    """The prompt-length buckets of the short-prompt metrics, (first, last) tokens: 1-15, 16-31, 32-63, 64-95 and
+    96 up to `width` - 1 (those below `width`)."""
+    edges = sorted({1, *(edge for edge in (16, 32, 64, 96) if edge < width), width})
+    return [(low, high - 1) for low, high in zip(edges, edges[1:], strict=False)]
+
+
+@torch.no_grad()
+def _pair_sums(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, indices: np.ndarray, eos_token_id: int,
+               precision: Precision, batch_size: int, codes=None, pad_token_id: int | None = None) -> dict:
+    """The sums behind `continuation_metrics` over the pairs `indices`: per predicted position the cross-entropy
+    (`loss`), the hits and the cross-entropy under a mismatched prompt (`mismatched_indices`), and every pair's total
+    cross-entropy (`rows`). With `pad_token_id` (short prompts) the prompt positions holding it are masked, as
+    upstream's generation masks them (`forward(x, prefix_pad_mask=...)`)."""
+    from ncm_train.conditioning import predicted_lengths
+
+    device = next(model.parameters()).device
+    others = mismatched_indices(pairs, indices)
+    sums = {name: torch.zeros(sum(predicted_lengths(vqvae, model)), dtype=torch.float64)
+            for name in ("loss", "hits", "mismatched")}
+    rows = []
+    for start in range(0, len(indices), batch_size):
+        part = indices[start : start + batch_size]
+        values = codes.get(part) if codes is not None else pairs.get(part)
+        values = torch.from_numpy(np.asarray(values, dtype=np.int64)).to(device)
+        for prompt_indices, name in ((part, "loss"), (others[start : start + batch_size], "mismatched")):
+            prompts = torch.from_numpy(pairs.prompts(prompt_indices)).to(device)
+            if codes is not None:
+                inputs, targets = generator_inputs_from_codes(vqvae, model, values, eos_token_id, prompts=prompts)
+            else:
+                inputs, targets = generator_inputs(vqvae, model, values, eos_token_id, prompts=prompts)
+            with precision.autocast():
+                if pad_token_id is None:
+                    logits = model(inputs)
+                else:
+                    logits = model(inputs, prefix_pad_mask=prompts == pad_token_id)
+            per_position = per_position_cross_entropy(logits, targets)
+            sums[name] += per_position.sum(dim=0).cpu().double()
+            if name == "loss":
+                sums["hits"] += (logits.argmax(dim=-1) == targets).sum(dim=0).cpu().double()
+                rows.append(per_position.double().sum(dim=1).cpu())
+    sums["rows"] = torch.cat(rows)
+    return sums
+
+
 @torch.no_grad()
 def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, eos_token_id: int,
-                         precision: Precision, batch_size: int, max_windows: int = 0, codes=None) -> dict:
+                         precision: Precision, batch_size: int, max_windows: int = 0, codes=None,
+                         short_windows: int | None = None) -> dict:
     """Validation cross-entropy of a continuation model on the first `max_windows` pairs of `pairs` (`WindowPairs`;
     0 = all), with clean conditioning: the next window given its prompt. `codes`: the cached codes of the successor
     windows (a `CodesCache` over the same pairs), else they are encoded.
@@ -268,38 +314,25 @@ def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, 
                                     `ncm-train continue-eval --baseline` scores both models on the same windows.
     mismatched_cross_entropy        `cross_entropy` with every successor given the prompt of a pair of another story
                                     (about half the set away): how much the model uses its prompt (equal = not at all)
-    """
+
+    These are measured on full prompts. With `short_windows` (not None; 0 = all) the same metrics of the first
+    `short_windows` short pairs (`WindowPairs.short_evaluation_indices`: a file's first tokens as the prompt, padded
+    and masked) follow with the prefix `short_` (`short_windows` their count), and the short pairs' cross-entropy by
+    prompt length (`prompt_length_buckets`): `short_cross_entropy_by_prompt_length` and
+    `short_windows_by_prompt_length`, keyed "first-last" tokens (empty buckets left out)."""
     from ncm_train.conditioning import predicted_lengths
 
     was_training = model.training
     model.eval()
-    device = next(model.parameters()).device
     lengths = predicted_lengths(vqvae, model)
     first = level_lengths(vqvae)[0] if model.predict_level0 else 0
     indices = pairs.evaluation_indices(max_windows)
     if len(indices) == 0:
         raise ValueError("No evaluation windows")
-    others = mismatched_indices(pairs, indices)
-    sums = {name: torch.zeros(sum(lengths), dtype=torch.float64) for name in ("loss", "hits", "mismatched")}
-    for start in range(0, len(indices), batch_size):
-        part = indices[start : start + batch_size]
-        values = codes.get(part) if codes is not None else pairs.get(part)
-        values = torch.from_numpy(np.asarray(values, dtype=np.int64)).to(device)
-        for prompt_indices, name in ((part, "loss"), (others[start : start + batch_size], "mismatched")):
-            prompts = torch.from_numpy(pairs.prompts(prompt_indices)).to(device)
-            if codes is not None:
-                inputs, targets = generator_inputs_from_codes(vqvae, model, values, eos_token_id, prompts=prompts)
-            else:
-                inputs, targets = generator_inputs(vqvae, model, values, eos_token_id, prompts=prompts)
-            with precision.autocast():
-                logits = model(inputs)
-            sums[name] += per_position_cross_entropy(logits, targets).sum(dim=0).cpu().double()
-            if name == "loss":
-                sums["hits"] += (logits.argmax(dim=-1) == targets).sum(dim=0).cpu().double()
-    model.train(was_training)
+    sums = _pair_sums(vqvae, model, pairs, indices, eos_token_id, precision, batch_size, codes)
     count = len(indices)
     per_position = sums["loss"] / count
-    return {
+    result = {
         "windows": count,
         "cross_entropy": float(per_position.mean()),
         "cross_entropy_by_level": per_level_mean(per_position, lengths),
@@ -308,3 +341,31 @@ def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, 
         "mismatched_cross_entropy": float((sums["mismatched"] / count).mean()),
         "predicted_level_lengths": lengths,
     }
+    if short_windows is not None:
+        short = pairs.short_evaluation_indices(short_windows)
+        if len(short) == 0:
+            raise ValueError("No short evaluation pairs (continuation.short_prompt_fraction / min_prompt_tokens)")
+        sums = _pair_sums(vqvae, model, pairs, short, eos_token_id, precision, batch_size, codes,
+                          pad_token_id=pairs.short_prompts.pad_token_id)
+        count = len(short)
+        per_position = sums["loss"] / count
+        prompt_lengths = pairs.prompt_lengths(short)
+        by_length, windows_by_length = {}, {}
+        for low, high in prompt_length_buckets(pairs.spec.length * pairs.prompt_windows):
+            inside = torch.from_numpy((prompt_lengths >= low) & (prompt_lengths <= high))
+            if inside.any():
+                label = f"{low}-{high}"
+                by_length[label] = float(sums["rows"][inside].sum() / (int(inside.sum()) * sum(lengths)))
+                windows_by_length[label] = int(inside.sum())
+        result.update({
+            "short_windows": count,
+            "short_cross_entropy": float(per_position.mean()),
+            "short_cross_entropy_by_level": per_level_mean(per_position, lengths),
+            "short_accuracy_by_level": per_level_mean(sums["hits"] / count, lengths),
+            "short_cross_entropy_after_first": float(per_position[first:].mean()),
+            "short_mismatched_cross_entropy": float((sums["mismatched"] / count).mean()),
+            "short_cross_entropy_by_prompt_length": by_length,
+            "short_windows_by_prompt_length": windows_by_length,
+        })
+    model.train(was_training)
+    return result
