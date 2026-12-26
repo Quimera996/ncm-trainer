@@ -84,6 +84,24 @@ cd ../.. && uv run ncm-train generate --checkpoint-dir artifacts/ours --samples 
 Pick your GPU's file in `configs/machines/` for `--machine`, or leave it out. Runs resume with
 `--resume`. Options, speed switches and hardware numbers are in [docs/guide.md](docs/guide.md).
 
+## Continuation
+
+A generator that reads one 128-token window (the prompt) and writes the next one. Off by default
+(`continuation.enabled`); with it off, training and export are what they were. Not trained on a GPU yet.
+
+```sh
+# from the unconditional run (its EMA weights), EMA on; batch 16 (the machine file says 32)
+uv run ncm-train generator --config configs/tinystories/generator_continuation.yaml --machine rtx4070-wsl \
+  train.batch_size=16 train.level_attention=true
+uv run ncm-train export --out artifacts/continuation --generator-run runs/tinystories/generator_continuation
+uv run ncm-train continue --checkpoint-dir artifacts/continuation --prompt-file story.txt --samples 3
+# many prompts (JSONL with name and prompt, e.g. MultiPL-E) -> JSONL {name, completions} + completions.jsonl.meta.json
+uv run ncm-train continue --checkpoint-dir artifacts/continuation --prompts-jsonl prompts.jsonl \
+  --out completions.jsonl --samples 20 --batch-size 10 --seed 0
+```
+
+Details: [docs/guide.md](docs/guide.md#continuation).
+
 ## Tests
 
 ```sh

@@ -225,6 +225,8 @@ def generate(checkpoint_dir: str | Path, *, config: str | Path | None = None, sa
     from utils.generation import Generator
     from utils.sample_generation import generate_samples, load_generation_config
 
+    from ncm_train.conditioning import is_continuation_model
+
     level_temperatures = dict(level_temperatures or {})
     checkpoint_dir = Path(checkpoint_dir).expanduser().resolve()
     config_path = Path(config).expanduser() if config else checkpoint_dir / GENERATION_FILE
@@ -237,6 +239,14 @@ def generate(checkpoint_dir: str | Path, *, config: str | Path | None = None, sa
         checkpoint_dir=str(checkpoint_dir), data_dir=None, samples=samples, batch_size=batch_size, seed=seed,
         temperature=temperature, top_k=top_k, top_p=top_p, cfg=None)
     generation_config, model_config = load_generation_config(config_path, arguments)
+    model_block = model_config.get("model") or {}
+    window = ((model_config.get("tokenizer") or {}).get("vqvae") or {}).get("context_length", 0)
+    # a continuation model by the rule `ncm-train continue` loads it with; upstream's other conditional models (XSum,
+    # Sudoku: no predict_level0; WMT14: a prefix longer than one window) meet the refusals below
+    if is_continuation_model(model_block.get("predict_level0", False), model_block.get("prefix_len", 1), window):
+        raise ValueError(f"this checkpoint holds a continuation model (model.prefix_len "
+                         f"{model_block.get('prefix_len')}, predict_level0 {model_block.get('predict_level0')}): it "
+                         f"needs a prompt. Use `ncm-train continue --checkpoint-dir {checkpoint_dir} --prompt ...`")
     if model_config.get("data"):
         raise ValueError("this checkpoint's config names conditioning data (data: ...): only unconditional "
                          "sampling is supported here; use upstream generate.py")

@@ -515,7 +515,7 @@ def _check_codes_caches(configs) -> None:
     """Open the training codes of every generator variant with `data.codes_dir` before anything runs, so a
     wrong directory in the last variant does not cost the runs before it. Raises as training would."""
     from ncm_train.codes_cache import open_codes
-    from ncm_train.data import open_windows
+    from ncm_train.data import generator_windows
     from ncm_train.generator_trainer import load_frozen_tokenizer
 
     checked, tokenizers = set(), {}
@@ -524,14 +524,15 @@ def _check_codes_caches(configs) -> None:
             continue
         data = config.data
         key = (str(data.codes_dir), str(config.tokenizer.path), str(data.train_bin), str(data.train_offsets),
-               str(data.window.mode), str(data.window.short_stories), str(data.pad_token_id))
+               str(data.window.mode), str(data.window.short_stories), str(data.pad_token_id),
+               str(config.get("continuation")))
         if key in checked:
             continue
         if str(config.tokenizer.path) not in tokenizers:
             vqvae, _, fingerprint = load_frozen_tokenizer(config.tokenizer.path, torch.device("cpu"))
             tokenizers[str(config.tokenizer.path)] = (vqvae, fingerprint)
         vqvae, fingerprint = tokenizers[str(config.tokenizer.path)]
-        windows = open_windows(data, "train", int(vqvae.context_length))
+        windows = generator_windows(config, "train", int(vqvae.context_length))  # pairs with continuation
         open_codes(str(data.codes_dir), "train", vqvae, fingerprint, windows, data.train_bin, required=True)
         checked.add(key)
 
