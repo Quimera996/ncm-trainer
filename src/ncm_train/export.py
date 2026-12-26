@@ -10,7 +10,9 @@
     <out>/<pre-tokenizer files>, e.g. the BPE vocabulary and merges
     <out>/prompts.pickle, references.pickle
                            continuation runs only: validation prompts and the windows that follow them, as token
-                           ids, the inputs of upstream `generate.py` (its `data.test` and `data.test_refs`)
+                           ids, the inputs of upstream `generate.py` (its `data.test` and `data.test_refs`).
+                           Real windows of the run's validation data, readable with the shipped BPE: left out with
+                           `data_samples=False` (--no-data-samples), for an export of private data you publish
 
 `tokenizer_fingerprint` and `weights` are the keys the official files do not have; upstream ignores
 them. The first is a hash of the weights of the tokenizer the generator was trained on: `ncm-train
@@ -87,9 +89,12 @@ class _Staged:
     copies: dict[str, Path] = field(default_factory=dict)    # file name -> file to copy
     texts: dict[str, str] = field(default_factory=dict)      # file name -> text
     blobs: dict[str, bytes] = field(default_factory=dict)    # file name -> bytes
+    removes: list[str] = field(default_factory=list)          # file names to delete from the directory
+    removed: list[str] = field(default_factory=list)          # those of `removes` that were there (install)
 
     def install(self, out_dir: Path) -> None:
-        """Write everything under temporary names, then rename into place."""
+        """Write everything under temporary names, then rename into place; then delete the files of `removes`
+        the directory holds (those deleted are in `removed`)."""
         out_dir.mkdir(parents=True, exist_ok=True)
         staged = []
         try:
@@ -123,6 +128,10 @@ class _Staged:
                 f"replaced: {', '.join(replaced) or 'none'}. Not replaced: {', '.join(pending)}. The "
                 f"directory may now hold files of two exports; run the export again."
             ) from error
+        for name in self.removes:
+            if (out_dir / name).is_file():
+                (out_dir / name).unlink()
+                self.removed.append(name)
 
 
 def _activate_upstream(checkpoint: dict, what: str) -> None:
@@ -393,11 +402,14 @@ def _continuation_inputs(config: dict, window_length: int) -> tuple[list, list] 
 
 
 def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer: dict | None = None,
-                     given_tokenizer: str | Path | None = None, weights: str = "raw") -> None:
+                     given_tokenizer: str | Path | None = None, weights: str = "raw",
+                     data_samples: bool = True) -> None:
     """Collect the files of a generator export into `staged`. `tokenizer` is the payload of a
     tokenizer exported in the same call; without it the tokenizer is looked up (`given_tokenizer`
     first: the --tokenizer option). `weights` (`_choose_weights`): `raw` exports the checkpoint's model as
-    it is, `ema` the same state dict with the trainable parameters replaced by their running average."""
+    it is, `ema` the same state dict with the trainable parameters replaced by their running average.
+    `data_samples` False: a continuation export without the validation prompts and references (and without
+    `data` / `data_dir` pointing at them); those files are deleted from `out_dir` on install."""
     config, extra = checkpoint["config"], checkpoint["extra"]
     if tokenizer is None:
         tokenizer = _stage_existing_tokenizer(out_dir, checkpoint, staged, given=given_tokenizer)
@@ -430,13 +442,21 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
 
     staged.payloads[GENERATOR_FILE] = {"model": state, "inference": inference}
     data, data_dir = {}, {}
-    if (config.get("continuation") or {}).get("enabled"):
+    if not data_samples:  # and none left in the directory by an earlier export into it
+        staged.removes += [PROMPTS_FILE, REFERENCES_FILE]
+    if (config.get("continuation") or {}).get("enabled") and not data_samples:
+        print(f"[export] no {PROMPTS_FILE} / {REFERENCES_FILE} written (--no-data-samples): upstream generate.py "
+              f"has no prompts for this continuation model; use `ncm-train continue`", flush=True)
+    elif (config.get("continuation") or {}).get("enabled"):
         inputs = _continuation_inputs(config, int(tokenizer_config["vqvae"]["context_length"]))
         if inputs is not None:
             staged.blobs[PROMPTS_FILE] = pickle.dumps(inputs[0])
             staged.blobs[REFERENCES_FILE] = pickle.dumps(inputs[1])
             data = {"test": PROMPTS_FILE, "test_refs": REFERENCES_FILE}
             data_dir = {"data_dir": str(out_dir.resolve())}
+            print(f"[export] warning: {PROMPTS_FILE} and {REFERENCES_FILE} contain {len(inputs[0])} windows of your "
+                  f"validation data (readable with the exported BPE); do not upload this export if the data is "
+                  f"private. Leave them out with --no-data-samples", flush=True)
     full_config = {
         "task": config["task"],
         "checkpoints": files,
@@ -462,6 +482,9 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
 def _report(out_dir: Path, staged: _Staged) -> None:
     names = [*staged.payloads, *staged.copies, *staged.texts, *staged.blobs]
     print(f"[export] wrote {', '.join(names)} into {out_dir}", flush=True)
+    if staged.removed:
+        print(f"[export] removed {', '.join(staged.removed)} from {out_dir} (left by an earlier export; "
+              f"--no-data-samples)", flush=True)
     if GENERATION_FILE in staged.texts:
         print(
             f"[export] note: {GENERATION_FILE} names this directory by its absolute path. After copying or "
@@ -473,7 +496,7 @@ def _report(out_dir: Path, staged: _Staged) -> None:
 
 def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
            generator_run: str | Path | None = None, overwrite_tokenizer: bool = False,
-           tokenizer: str | Path | None = None, weights: str | None = None) -> None:
+           tokenizer: str | Path | None = None, weights: str | None = None, data_samples: bool = True) -> None:
     """Export a tokenizer run, a generator run, or both into `out_dir`.
 
     With both, the generator run must have been trained on that tokenizer run; this is checked
@@ -483,7 +506,9 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
     hold the weights the generator was trained on. `weights` (--weights) chooses the generator's
     weights: `raw`, or `ema` (the weight EMA of a run trained with `train.ema`, refused when the
     checkpoint holds none); None takes the EMA when there is one, else the raw weights. The choice is
-    printed and written into `generator.pt`.
+    printed and written into `generator.pt`. `data_samples` False (--no-data-samples) leaves out the
+    validation prompts and references a continuation export otherwise carries (real windows of the data), and
+    deletes those an earlier export left in `out_dir`.
     """
     if tokenizer_run is None and generator_run is None:
         raise ValueError("Nothing to export: give a tokenizer run, a generator run, or both")
@@ -492,6 +517,8 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
                          "and without --tokenizer-run")
     if weights is not None and generator_run is None:
         raise ValueError("--weights chooses the weights of a generator run: give it with --generator-run")
+    if not data_samples and generator_run is None:
+        raise ValueError("--no-data-samples is about a generator run's export: give it with --generator-run")
     given_tokenizer = tokenizer
     out_dir = Path(out_dir)
     tokenizer = _run_checkpoint(tokenizer_run, "tokenizer") if tokenizer_run is not None else None
@@ -511,7 +538,7 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
             tokenizer, out_dir, overwrite=overwrite_tokenizer, replaces_generator=generator is not None)
     if generator is not None:
         _stage_generator(generator, out_dir, staged, tokenizer=payload, given_tokenizer=given_tokenizer,
-                         weights=weights)
+                         weights=weights, data_samples=data_samples)
     staged.install(out_dir)
     generator_path = out_dir / GENERATOR_FILE
     if tokenizer is not None and generator is None and generator_path.is_file():
@@ -527,7 +554,7 @@ def export_tokenizer(run: str | Path, out_dir: str | Path, overwrite: bool = Fal
 
 
 def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path | None = None,
-                     weights: str | None = None) -> Path:
+                     weights: str | None = None, data_samples: bool = True) -> Path:
     """Write `generator.pt`, `config.yaml` and `generation.yaml` of a generator run into `out_dir`.
 
     `out_dir` must already hold the tokenizer the generator was trained on, or that tokenizer must be
@@ -535,5 +562,5 @@ def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path
     from the current directory): it is then copied in, with its pre-tokenizer files. `weights`: see
     `export`.
     """
-    export(out_dir, generator_run=run, tokenizer=tokenizer, weights=weights)
+    export(out_dir, generator_run=run, tokenizer=tokenizer, weights=weights, data_samples=data_samples)
     return Path(out_dir) / GENERATOR_FILE

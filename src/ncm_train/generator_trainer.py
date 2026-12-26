@@ -124,6 +124,14 @@ class GeneratorTrainer(Trainer):
             vocab = tokenizer_vocab(config.tokenizer.path)  # read once for both splits
         self.train_windows = generator_windows(config, "train", window_length, vocab=vocab)
         self.valid_windows = generator_windows(config, "valid", window_length, vocab=vocab)
+        for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
+            if self.short_prompts and pairs.short_count == 0:  # else sampling and evaluating them fail later
+                raise ValueError(
+                    f"continuation.short_prompt_fraction is {float(config.continuation.short_prompt_fraction)}, but "
+                    f"the {split} split has no short pairs: no story holds continuation.min_prompt_tokens "
+                    f"({int(config.continuation.min_prompt_tokens)}) tokens and {pairs.min_successor_tokens} more "
+                    f"(the successor's least tokens). Lower continuation.min_prompt_tokens or "
+                    f"continuation.min_successor_tokens, or set continuation.short_prompt_fraction: 0")
         if self.short_prompts and self.processes.is_main:
             for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
                 print(f"[generator] {split}: {pairs.full_count:,} full pairs, {pairs.short_count:,} short pairs "

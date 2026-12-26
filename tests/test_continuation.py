@@ -465,6 +465,49 @@ def test_the_export_carries_validation_prompts_for_upstream(exported, toy):
     assert any(len(reference) < WINDOW for reference in references)  # a cut reference is among them
 
 
+def test_the_data_samples_are_flagged_and_can_be_left_out(toy, tmp_path, capsys):
+    """prompts.pickle and references.pickle are real validation windows: the export says so, and
+    --no-data-samples leaves them out (and the config entries that point at them)."""
+    export(tmp_path / "with", generator_run=toy["root"] / "continuation")
+    printed = capsys.readouterr().out
+    assert "contain 16 windows of your validation data" in printed and "do not upload" in printed
+    assert "--no-data-samples" in printed
+    main(["export", "--out", str(tmp_path / "without"), "--generator-run", str(toy["root"] / "continuation"),
+          "--no-data-samples"])
+    printed = capsys.readouterr().out
+    assert "windows of your validation data" not in printed and "no prompts.pickle" in printed
+    without = tmp_path / "without"
+    assert not (without / "prompts.pickle").exists() and not (without / "references.pickle").exists()
+    assert not OmegaConf.load(without / "config.yaml").data
+    assert "data_dir" not in OmegaConf.load(without / "generation.yaml")
+    assert "prompts" not in (without / "generation.yaml").read_text()
+    # the model is the same, and `continue` still works on it
+    assert torch.load(without / "generator.pt", weights_only=False)["model"].keys() == \
+        torch.load(tmp_path / "with" / "generator.pt", weights_only=False)["model"].keys()
+    assert load_runtime(without, device="cpu") is not None
+    with pytest.raises(ValueError, match="--no-data-samples is about a generator run"):
+        export(tmp_path / "tokenizer-only", tokenizer_run=toy["root"] / "tokenizer", data_samples=False)
+
+
+def test_no_data_samples_into_an_earlier_export_removes_its_prompts_and_references(toy, tmp_path, capsys):
+    """An export with the data samples, then one with --no-data-samples into the same directory: the earlier
+    prompts.pickle and references.pickle are deleted (those two names only), and the output says so."""
+    out = tmp_path / "export"
+    export(out, generator_run=toy["root"] / "continuation")
+    assert (out / "prompts.pickle").is_file() and (out / "references.pickle").is_file()
+    (out / "notes.txt").write_text("mine", encoding="utf-8")
+    kept = sorted(path.name for path in out.iterdir() if path.name not in ("prompts.pickle", "references.pickle"))
+    capsys.readouterr()
+    main(["export", "--out", str(out), "--generator-run", str(toy["root"] / "continuation"), "--no-data-samples"])
+    printed = capsys.readouterr().out
+    assert f"removed prompts.pickle, references.pickle from {out}" in printed
+    assert sorted(path.name for path in out.iterdir()) == kept  # nothing else deleted, nothing left staged
+    assert (out / "notes.txt").read_text(encoding="utf-8") == "mine"
+    # again: nothing left to delete, nothing said about it
+    main(["export", "--out", str(out), "--generator-run", str(toy["root"] / "continuation"), "--no-data-samples"])
+    assert "removed" not in capsys.readouterr().out
+
+
 def test_upstream_generate_script_continues_the_exported_prompts(exported, upstream_root):
     environment = {**os.environ, "NCM_DEVICE": "cpu", "PYTHONDONTWRITEBYTECODE": "1"}
     result = subprocess.run(
@@ -495,8 +538,57 @@ def test_continue_writes_the_next_window_of_a_prompt(exported, baseline, toy, ca
           "--device", "cpu", "--out", str(tmp_path / "out.json")])
     assert f"[continuation 1] {runtime.decode(truth)}" in capsys.readouterr().out
     assert json.loads((tmp_path / "out.json").read_text())["continuations"][0]["token_ids"] == truth
+    # an empty prompt is refused before sampling, as an empty prompt of a --prompts-jsonl file
+    with pytest.raises(ValueError, match="^prompt is empty$"):
+        continue_prompt(runtime, "")
+    (tmp_path / "empty.txt").write_text("\n", encoding="utf-8")
+    for source in (["--prompt", ""], ["--prompt-file", str(tmp_path / "empty.txt")]):
+        with pytest.raises(SystemExit, match="^ncm-train continue: prompt is empty$"):
+            main(["continue", "--checkpoint-dir", str(exported), *source, "--device", "cpu",
+                  "--out", str(tmp_path / "empty.json")])
+    assert not (tmp_path / "empty.json").exists()
     with pytest.raises(SystemExit, match="unconditional generator"):
         main(["continue", "--checkpoint-dir", str(toy["root"] / "baseline"), "--prompt", "x", "--device", "cpu"])
+
+
+def test_an_export_whose_prompt_pad_id_is_not_the_tokenizers_pad_is_refused_at_load(exported, tmp_path):
+    """model.prefix_pad_token_id set to another id than the tokenizer's pad: upstream masks every prompt position
+    holding it, so prompts holding that id would be masked; refused when loaded, whatever the prompt."""
+    moved = tmp_path / "export"
+    shutil.copytree(exported, moved)
+    config = OmegaConf.load(moved / "config.yaml")
+    other = int(config.model.prefix_pad_token_id) + 1
+    config.model.prefix_pad_token_id = other
+    OmegaConf.save(config, moved / "config.yaml")
+    with pytest.raises(ValueError, match=rf"model.prefix_pad_token_id \({other}\) is not the tokenizer's pad token"):
+        load_runtime(moved, device="cpu")
+    with pytest.raises(SystemExit, match=rf"model.prefix_pad_token_id \({other}\)"):
+        main(["continue", "--checkpoint-dir", str(moved), "--prompt", "x", "--device", "cpu"])
+
+
+def test_an_export_without_a_prompt_pad_id_continues_full_prompts_and_refuses_padded_ones(exported, toy, tmp_path):
+    """model.prefix_pad_token_id unset: the export loads and a full-window prompt is continued as before; a prompt
+    that needs padding is refused (it would not be masked), by `continue` and before any line of a prompts file."""
+    moved = tmp_path / "export"
+    shutil.copytree(exported, moved)
+    config = OmegaConf.load(moved / "config.yaml")
+    config.model.prefix_pad_token_id = None
+    OmegaConf.save(config, moved / "config.yaml")
+    runtime, reference = load_runtime(moved, device="cpu"), load_runtime(exported, device="cpu")
+    pairs = toy["trainer"].valid_windows
+    text = runtime.decode(pairs.prompts([0])[0].tolist(), cut_at_eos=False)
+    result = continue_prompt(runtime, text, temperature=0)
+    assert result["continuations"] == continue_prompt(reference, text, temperature=0)["continuations"]
+    message = r"model.prefix_pad_token_id \(None\) is not the tokenizer's pad token .*short prompts would not be masked"
+    with pytest.raises(ValueError, match=message):
+        continue_prompt(runtime, text[:5], temperature=0)
+    with pytest.raises(SystemExit, match=message):
+        main(["continue", "--checkpoint-dir", str(moved), "--prompt", text[:5], "--device", "cpu"])
+    prompts = toy_prompts(runtime, pairs)
+    assert [record["name"] for record in continue_jsonl(runtime, prompts[:2], samples=1, temperature=0)] == \
+        ["full_0", "full_1"]
+    with pytest.raises(ValueError, match=message):
+        continue_jsonl(runtime, prompts, samples=1, temperature=0)  # refused before the first record is asked for
 
 
 @pytest.fixture(scope="module")
@@ -533,6 +625,53 @@ def test_continue_eval_compares_with_the_prompt_a_mismatched_one_and_an_uncondit
     assert json.loads(out.read_text())["greedy"]["windows"] == 4
     with pytest.raises(SystemExit, match="unconditional generator"):
         main(["continue-eval", "--checkpoint-dir", str(baseline), "--config", str(config_file), "--device", "cpu"])
+
+
+def test_continue_eval_loads_the_baseline_it_is_given_and_refuses_a_missing_or_non_export_one(exported, baseline, toy,
+                                                                                              tmp_path):
+    """--baseline is an export directory or its generator file, loaded from exactly that file (not from a
+    generator.pt beside it); a missing one or a file that is not an exported generator is a clean refusal."""
+    settings = {"max_windows": 8, "greedy_windows": 4, "batch_size": 8, "device": "cpu"}
+    by_directory = evaluate_export(exported, toy["config"], baseline=baseline, **settings)["baseline"]
+    by_file = evaluate_export(exported, toy["config"], baseline=baseline / "generator.pt", **settings)["baseline"]
+    # reported as given, with the file loaded from it
+    assert (by_directory["checkpoint_dir"], by_directory["file"]) == (str(baseline), str(baseline / "generator.pt"))
+    assert (by_file["checkpoint_dir"], by_file["file"]) == (str(baseline / "generator.pt"),) * 2
+    assert {key: value for key, value in by_file.items() if key != "checkpoint_dir"} == \
+        {key: value for key, value in by_directory.items() if key != "checkpoint_dir"}
+    mixed = tmp_path / "mixed"  # the baseline under another name, beside the continuation model's generator.pt
+    mixed.mkdir()
+    shutil.copyfile(exported / "generator.pt", mixed / "generator.pt")
+    shutil.copyfile(baseline / "generator.pt", mixed / "unconditional.pt")
+    renamed = evaluate_export(exported, toy["config"], baseline=mixed / "unconditional.pt", **settings)["baseline"]
+    assert (renamed["checkpoint_dir"], renamed["file"]) == (str(mixed / "unconditional.pt"),) * 2  # not mixed/
+    assert {key: value for key, value in renamed.items() if key not in ("checkpoint_dir", "file")} == \
+        {key: value for key, value in by_directory.items() if key not in ("checkpoint_dir", "file")}
+    torch.save({"model": {}, "config": {}, "extra": {}}, tmp_path / "training.pt")  # a training checkpoint's keys
+    (tmp_path / "empty").mkdir()
+    refused = {tmp_path / "nowhere": "no generator.pt there", tmp_path / "empty": "no generator.pt there",
+               tmp_path / "training.pt": "not an exported generator"}
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(OmegaConf.to_yaml(toy["config"]), encoding="utf-8")
+    for given, message in refused.items():
+        with pytest.raises(ValueError, match=message):
+            evaluate_export(exported, toy["config"], baseline=given, **settings)
+        with pytest.raises(SystemExit, match=f"^ncm-train continue-eval: --baseline .*{message}"):
+            main(["continue-eval", "--checkpoint-dir", str(exported), "--config", str(config_file),
+                  "--baseline", str(given), "--max-windows", "8", "--greedy-windows", "4", "--device", "cpu"])
+
+
+def test_continue_eval_refuses_a_baseline_of_another_tokenizer_before_loading_its_weights(exported, baseline, toy,
+                                                                                         tmp_path):
+    """A baseline trained on another tokenizer is refused by its fingerprint before its weights are loaded: its
+    weights may not even fit the model built on this tokenizer (here an extra key a strict load would refuse)."""
+    checkpoint = torch.load(baseline / "generator.pt", map_location="cpu", weights_only=False)
+    checkpoint["inference"]["tokenizer_fingerprint"] = "0" * 64
+    checkpoint["model"]["not_in_this_model"] = torch.zeros(1)
+    torch.save(checkpoint, tmp_path / "other.pt")
+    with pytest.raises(ValueError, match=r"--baseline .*other\.pt was trained on another tokenizer than"):
+        evaluate_export(exported, toy["config"], baseline=tmp_path / "other.pt", max_windows=8, greedy_windows=4,
+                        batch_size=8, device="cpu")
 
 
 def test_token_comparison_counts_the_reference_tokens_only():
@@ -1685,6 +1824,45 @@ def test_continue_eval_refuses_a_config_whose_prompt_pad_id_is_not_the_exports(s
     with pytest.raises(ValueError, match=f"prefix_pad_token_id \\({PAD + 1}\\) is not the one of .* \\({PAD}\\)"):
         evaluate_export(short_export["export"], finalize_config(raw), max_windows=8, greedy_windows=4, batch_size=8,
                         device="cpu")
+
+
+def without_short_pairs(monkeypatch, module, splits=("train", "valid")):
+    """`generator_windows` of `module` giving no short pairs for `splits`, as a data set without room for any."""
+    real = module.generator_windows
+
+    def windows(config, split, window_length, short_prompts=None, vocab=None):
+        if split in splits:
+            short_prompts = False
+        return real(config, split, window_length, short_prompts=short_prompts, vocab=vocab)
+
+    monkeypatch.setattr(module, "generator_windows", windows)
+
+
+@pytest.mark.parametrize("split", ["train", "valid"])
+def test_a_short_prompt_run_refuses_a_split_without_short_pairs_before_training(dataset, trained_tokenizer, tmp_path,
+                                                                                monkeypatch, split):
+    from ncm_train import generator_trainer
+
+    without_short_pairs(monkeypatch, generator_trainer, splits=(split,))
+    config = short_config(dataset["data"], tmp_path / "run", trained_tokenizer["path"], max_steps=2)
+    with pytest.raises(ValueError, match=f"short_prompt_fraction is 0.5, but the {split} split has no short pairs: "
+                                         f"no story holds continuation.min_prompt_tokens \\(4\\) tokens and 4 more"):
+        GeneratorTrainer(config)
+    assert not (tmp_path / "run" / "metrics.jsonl").exists()
+
+
+def test_continue_eval_reports_short_pairs_not_measured_when_there_are_none(short_export, monkeypatch):
+    import ncm_train.data as data
+
+    settings = {"max_windows": 8, "greedy_windows": 4, "batch_size": 8, "device": "cpu"}
+    reference = evaluate_export(short_export["export"], short_export["config"], **settings)
+    without_short_pairs(monkeypatch, data)
+    result = evaluate_export(short_export["export"], short_export["config"], **settings)
+    assert result["short_pairs"] == ("not measured: no short pairs (no validation story holds "
+                                     "continuation.min_prompt_tokens (4) tokens and 4 more)")
+    assert result["continuation"] == {key: value for key, value in reference["continuation"].items()
+                                      if not key.startswith("short_")}
+    assert result["pairs"] == reference["pairs"] and result["greedy"] == reference["greedy"]
 
 
 def test_the_short_prompt_metrics_are_those_of_the_masked_forward_bucket_by_bucket(dataset, trained_tokenizer,

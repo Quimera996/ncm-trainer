@@ -120,7 +120,8 @@ upstream `generate()` and `generate.py` load the export unchanged.
   starts from the weights it starts from, not from the source's average. Evaluation reports
   `valid_cross_entropy_ema`, `_ema_by_level`, `valid_cross_entropy_after_first_ema` and
   `valid_mismatched_cross_entropy_ema`; the export holds the average unless `--weights raw`, plus
-  `prompts.pickle` / `references.pickle` (16 validation pairs) for upstream `generate.py`.
+  `prompts.pickle` / `references.pickle` (16 validation pairs) for upstream `generate.py`. Those are real
+  windows of your data: `--no-data-samples` leaves them out, for an export you publish.
 - **Metrics.** `valid_cross_entropy` covers all levels; `valid_cross_entropy_after_first` levels
   2..K (not comparable with an unconditional run: other windows); `valid_mismatched_cross_entropy`
   gives each window the prompt of another story (equal = the prompt is not used).

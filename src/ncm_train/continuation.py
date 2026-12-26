@@ -47,7 +47,11 @@ def _upstream_device(device: torch.device):
 
 def load_runtime(checkpoint_dir: str | Path, device: str = "auto", precision: str = "fp32"):
     """The export loaded by upstream's own inference class (`utils.generation.Generator`): no compile, no CUDA
-    graphs, a key/value cache. Refuses a model that is not a continuation model."""
+    graphs, a key/value cache. Refuses a model that is not a continuation model, and one whose
+    `model.prefix_pad_token_id` is set to another id than the tokenizer's pad token (upstream masks every prompt
+    position holding that id, so prompts holding it would be masked). An export without a
+    `model.prefix_pad_token_id` loads, and its prompts are refused when they need padding (`require_prompt_pad`):
+    full-window prompts need no mask."""
     from ncm_train.conditioning import is_continuation_model
     from ncm_train.runtime import pick_device
     from ncm_train.upstream import use_upstream
@@ -72,10 +76,15 @@ def load_runtime(checkpoint_dir: str | Path, device: str = "auto", precision: st
     with _upstream_device(pick_device(device)), contextlib.redirect_stdout(sys.stderr):
         runtime = Generator(config, checkpoint_dir, options)
     prefix_pad = config.model.get("prefix_pad_token_id")
-    if prefix_pad is None or int(prefix_pad) != runtime.pad:
-        # a short prompt is padded with the tokenizer's pad; upstream masks prompt positions holding prefix_pad_token_id
+    runtime.prompt_pad_problem = None
+    # a short prompt is padded with the tokenizer's pad; upstream masks prompt positions holding prefix_pad_token_id
+    if prefix_pad is not None and int(prefix_pad) != runtime.pad:
         raise ValueError(f"{checkpoint_dir}: model.prefix_pad_token_id ({prefix_pad}) is not the tokenizer's pad token "
-                         f"({runtime.pad}): short prompts would not be masked")
+                         f"({runtime.pad}): short prompts would not be masked, and prompts holding {prefix_pad} "
+                         f"would be")
+    if prefix_pad is None:
+        runtime.prompt_pad_problem = (f"{checkpoint_dir}: model.prefix_pad_token_id ({prefix_pad}) is not the "
+                                      f"tokenizer's pad token ({runtime.pad}): short prompts would not be masked")
     runtime.provenance = export_provenance(checkpoint_dir, config)
     runtime.provenance.update(device=str(runtime.device), precision="bf16" if runtime._use_bf16 else "fp32")
     return runtime
@@ -118,6 +127,14 @@ def prompt_window(ids: list[int], length: int, pad: int,
     else:
         note = None
     return padded, note
+
+
+def require_prompt_pad(runtime, ids: list[int], length: int) -> None:
+    """Refuse a prompt shorter than the window (`length`) when the export cannot mask its padding (`load_runtime`'s
+    `prompt_pad_problem`); a full-window prompt is never padded."""
+    problem = getattr(runtime, "prompt_pad_problem", None)
+    if problem is not None and len(ids) < length:
+        raise ValueError(problem)
 
 
 def smallest_codebook(model) -> int:
@@ -185,10 +202,13 @@ def continue_prompt(runtime, text: str, samples: int = 1, windows: int = 1, seed
     """Continue `text`: `samples` continuations of `windows` windows each, every window prompted by the window
     before it (the text's last window first); a sample stops at its end-of-story token. Sampling settings default
     to the export's `generation` block; temperature 0 is greedy. `batch_size`: samples drawn at a time (None = all
-    at once)."""
+    at once). An empty prompt (no tokens) is refused before any sampling."""
     length = int(runtime.config.model.prefix_len)
     sampling = _set_sampling(runtime, temperature, top_k, top_p)
     ids = runtime.tokenizer.pre_tokenizer.encode(text)
+    if not ids:  # as `continue_prompts` refuses an empty prompt of a --prompts-jsonl file
+        raise ValueError("prompt is empty")
+    require_prompt_pad(runtime, ids, length)
     prompt, note = prompt_window(ids, length, runtime.pad, getattr(runtime, "provenance", {}).get("short_prompts"))
     torch.manual_seed(seed)
     written = _sample_windows(runtime, prompt, samples, windows, batch_size)
@@ -281,6 +301,7 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
         ids = runtime.tokenizer.pre_tokenizer.encode(text)
         if not ids:
             raise ValueError(f"prompt {item['name']!r} is empty")
+        require_prompt_pad(runtime, ids, length)
         encoded.append((item["name"], ids, suffix))
 
     @torch.no_grad()
@@ -339,6 +360,37 @@ def _greedy_tokens(model, vqvae, prompts: torch.Tensor, first: torch.Tensor | No
     return vqvae.decoder(latent).argmax(dim=-1)
 
 
+def _load_baseline(given: Path, vqvae, device: torch.device, fingerprint: str, checkpoint_dir: Path):
+    """The unconditional generator of `--baseline`: an export directory (its `generator.pt`) or a generator file of
+    an export, loaded from exactly that file. Returns the model, its `inference` block and the file. A missing file,
+    one that is not an exported generator (no `inference` block, as a training checkpoint) or one trained on another
+    tokenizer than `fingerprint` (checked before the model is built) is a ValueError."""
+    import pickle
+
+    from ncm_train.checkpoint import load_checkpoint
+    from ncm_train.export import FINGERPRINT_KEY, GENERATOR_FILE
+    from ncm_train.upstream import build_generator
+
+    path = given / GENERATOR_FILE if given.is_dir() else given
+    if not path.is_file():
+        raise ValueError(f"--baseline {given}: no {GENERATOR_FILE} there; give the export directory of an "
+                         f"unconditional generator or its {GENERATOR_FILE}")
+    try:
+        checkpoint = load_checkpoint(path)
+    except (RuntimeError, pickle.UnpicklingError, EOFError) as error:
+        raise ValueError(f"--baseline {path} is not an exported generator: {error}") from error
+    inference = checkpoint.get("inference") if isinstance(checkpoint, dict) else None
+    if not isinstance(inference, dict) or "model" not in checkpoint or "model" not in (inference.get("config") or {}):
+        raise ValueError(f"--baseline {path} is not an exported generator (no inference block: a training checkpoint? "
+                         f"export it with ncm-train export)")
+    recorded = inference.get(FINGERPRINT_KEY)
+    if recorded is not None and recorded != fingerprint:
+        raise ValueError(f"--baseline {path} was trained on another tokenizer than {checkpoint_dir}'s")
+    model = build_generator(vqvae, inference["config"]["model"]).to(device)
+    model.load_state_dict(checkpoint["model"], strict=True)
+    return model.eval(), inference, path
+
+
 def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | None = None, max_windows: int = 256,
                     greedy_windows: int = 64, batch_size: int = 16, device: str = "auto",
                     precision: str = "fp32") -> dict:
@@ -357,7 +409,6 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
                      this tokenizer can do), and with a baseline its greedy window (most likely first code)
     """
     from ncm_train.check import load_generator
-    from ncm_train.checkpoint import load_checkpoint
     from ncm_train.conditioning import is_continuation_model, require_supported
     from ncm_train.data import generator_windows, tokenizer_vocab
     from ncm_train.evaluation import continuation_metrics, generator_metrics
@@ -389,11 +440,8 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
         raise ValueError(f"The generator in {checkpoint_dir} was trained on another tokenizer than the one beside it")
     base = None
     if baseline is not None:
-        base_path = Path(baseline) / GENERATOR_FILE if Path(baseline).is_dir() else Path(baseline)
-        recorded = load_checkpoint(base_path)["inference"].get(FINGERPRINT_KEY)
-        if recorded is not None and recorded != fingerprint:
-            raise ValueError(f"--baseline {base_path} was trained on another tokenizer than {checkpoint_dir}'s")
-        base, base_inference = load_generator(base_path.parent, vqvae, torch_device)
+        base, base_inference, base_path = _load_baseline(Path(baseline), vqvae, torch_device, fingerprint,
+                                                         checkpoint_dir)
         require_supported(base)
     # short pairs too, measured whatever the config's short_prompt_fraction (a model trained on full prompts only
     # included), cut with the export's own BPE vocabulary; not without a prompt pad id to mask them by
@@ -415,6 +463,9 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
         # window), or the export may lack the BPE vocabulary their line-end cuts need (a hand-assembled directory)
         short_note = f"not measured: {error}"
         pairs = generator_windows(config, "valid", int(vqvae.context_length), short_prompts=False)
+    if short_note is None and pairs.short_count == 0:
+        short_note = (f"not measured: no short pairs (no validation story holds continuation.min_prompt_tokens "
+                      f"({int(config.continuation.min_prompt_tokens)}) tokens and {pairs.min_successor_tokens} more)")
     # which weights each file holds (`inference.weights`, as `continue` reports them) and the EMA's record
     result = {"checkpoint_dir": str(checkpoint_dir), "weights": inference.get(WEIGHTS_KEY) or "not recorded",
               "weights_ema": inference.get(WEIGHTS_EMA_KEY), "pairs": pairs.full_count,
@@ -434,7 +485,8 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
             codes = encode_codes(vqvae, tokens)[:, :first_length].cpu()
             first_ce += float(-unigram[codes].log().sum())
             count += codes.numel()
-        result["baseline"] = {"checkpoint_dir": str(base_path.parent),
+        # the path as given (an export directory or a generator file) and the file loaded from it
+        result["baseline"] = {"checkpoint_dir": str(baseline), "file": str(base_path),
                               "weights": base_inference.get(WEIGHTS_KEY) or "not recorded",
                               "weights_ema": base_inference.get(WEIGHTS_EMA_KEY),
                               "cross_entropy_after_first": metrics["cross_entropy"],

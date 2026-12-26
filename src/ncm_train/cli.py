@@ -1,5 +1,5 @@
 """Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark |
-continue | continue-eval`.
+continue | continue-eval | ruby-eval`.
 
 Training also runs as several processes on the GPUs of one machine:
 `torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`."""
@@ -54,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="with --generator-run: which weights to export, the trained ones (raw) or their "
                              "running average (ema, of a run trained with train.ema.enabled=true; refused when "
                              "the checkpoint holds none). Default: ema when the checkpoint holds one, else raw")
+    export.add_argument("--no-data-samples", dest="data_samples", action="store_false",
+                        help="with --generator-run of a continuation run: leave out prompts.pickle and "
+                             "references.pickle (16 real validation windows, readable with the exported BPE). "
+                             "Use it for an export of private data you publish; upstream generate.py then has no "
+                             "prompts for it (ncm-train continue still works)")
     export.add_argument("--overwrite-tokenizer", action="store_true",
                         help="write tokenizer.pt even when the directory holds a generator.pt trained on other "
                              "tokenizer weights (that generator.pt then no longer matches)")
@@ -182,6 +187,10 @@ def build_parser() -> argparse.ArgumentParser:
     cont_eval.add_argument("--precision", default="fp32", choices=["auto", "bf16", "fp16", "fp32"])
     cont_eval.add_argument("--out", help="also write the numbers as JSON")
     cont_eval.add_argument("overrides", nargs="*", help="config overrides")
+
+    from ncm_train.ruby_eval.cli import add_parser as add_ruby_eval
+
+    add_ruby_eval(commands)
     return parser
 
 
@@ -313,12 +322,17 @@ def _run(args: argparse.Namespace) -> None:
         print(json.dumps(result, indent=2), flush=True)
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    elif args.command == "ruby-eval":
+        from ncm_train.ruby_eval.cli import run as run_ruby_eval
+
+        run_ruby_eval(args)
     elif args.command == "export":
         from ncm_train.export import export
 
         try:
             export(args.out, tokenizer_run=args.tokenizer_run, generator_run=args.generator_run,
-                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer, weights=args.weights)
+                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer, weights=args.weights,
+                   data_samples=args.data_samples)
         except (FileExistsError, FileNotFoundError, ValueError) as error:
             raise SystemExit(f"ncm-train export: {error}") from error
     else:

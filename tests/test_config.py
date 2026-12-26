@@ -26,6 +26,34 @@ def test_shipped_configs_load_with_the_paper_settings():
         assert load_config(REPO_ROOT / f"configs/smoke/{name}.yaml").stage == name
 
 
+def test_ruby_configs_load_with_the_settings_we_ran():
+    """configs/ruby: the TinyStories recipes on Ruby windows, with repo-relative paths (docs/ruby.md)."""
+    compressor = load_config(REPO_ROOT / "configs/ruby/compressor.yaml")
+    assert (compressor.stage, compressor.task) == ("tokenizer", "ruby")
+    assert (compressor.train.max_steps, compressor.train.global_batch_size) == (30000, 4096)
+    assert compressor.data.window == {"mode": "story_start", "short_stories": "pad"}
+    assert compressor.data.train_offsets == "data/ruby/train_bpe_8192_offsets_pad.npy"
+    assert compressor.vqvae.in_vocab_size == 8192 and compressor.train.ignore_pad_in_loss is True
+    generator = load_config(REPO_ROOT / "configs/ruby/generator.yaml")
+    assert (generator.stage, generator.task) == ("generator", "ruby")
+    assert (generator.train.max_steps, generator.train.global_batch_size) == (50000, 2048)
+    assert (generator.train.lr.peak, generator.train.lr.floor, generator.train.lr.warmup_steps) == (3e-4, 3e-5, 500)
+    assert generator.train.ema.enabled is True and generator.train.ema.decay == 0.999
+    assert generator.train.level_attention is True
+    assert generator.data.window == {"mode": "story_start", "short_stories": "continue"}
+    assert generator.data.train_offsets == "data/ruby/train_bpe_8192_offsets_full.npy"
+    assert generator.tokenizer.path == "artifacts/ruby-compressor/tokenizer.pt"
+    assert generator.checkpoint.keep_milestones is True
+    continuation = load_config(REPO_ROOT / "configs/ruby/generator_continuation.yaml")
+    assert continuation.continuation.enabled is True and continuation.continuation.short_prompt_fraction == 0.5
+    assert (continuation.train.max_steps, continuation.train.global_batch_size) == (10000, 1024)
+    assert (continuation.model.prefix_len, continuation.model.context_length) == (128, 256)
+    assert continuation.train.init_from == "runs/ruby/generator/checkpoints/step_00015000.pt"
+    assert continuation.data.train_offsets is None
+    for config in (compressor, generator, continuation):
+        assert config.run_dir.startswith("runs/ruby/") and config.data.train_bin == "data/ruby/train_bpe_8192.bin"
+
+
 def test_overrides_and_checks(dataset, tmp_path):
     base = OmegaConf.to_container(tokenizer_config(dataset, tmp_path))
     path = tmp_path / "config.yaml"
