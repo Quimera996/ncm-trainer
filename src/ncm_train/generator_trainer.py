@@ -10,12 +10,21 @@ from omegaconf import OmegaConf
 
 from ncm_train.checkpoint import load_checkpoint, state_fingerprint
 from ncm_train.codes_cache import CodesCache, open_codes
-from ncm_train.conditioning import generator_inputs, generator_inputs_from_codes, require_supported
+from ncm_train.conditioning import generator_inputs, generator_inputs_from_codes, predicted_lengths, require_supported
 from ncm_train.corruption import corruption_rates, corruption_replacements
-from ncm_train.data import STREAM_CORRUPTION, STREAM_UNIGRAM, TokenWindows, open_windows
-from ncm_train.evaluation import generator_metrics
+from ncm_train.data import (
+    STREAM_CORRUPTION,
+    STREAM_UNIGRAM,
+    TokenWindows,
+    WindowPairs,
+    generator_windows,
+    short_prompt_summary,
+    tokenizer_vocab,
+)
+from ncm_train.evaluation import continuation_metrics, generator_metrics
+from ncm_train.export import ema_text
 from ncm_train.generator_forward import GeneratorForward, chunked_generator_loss, level_layout
-from ncm_train.initialization import init_generator
+from ncm_train.initialization import init_from_checkpoint, init_generator
 from ncm_train.losses import generator_loss, position_weights
 from ncm_train.runtime import cpu_generator, no_autocast, release_cached_memory
 from ncm_train.trainer import Trainer
@@ -52,13 +61,15 @@ def relative_to_working_directory(path: str | Path) -> str | None:
 
 
 @torch.no_grad()
-def level0_unigram(vqvae: torch.nn.Module, windows: TokenWindows, num_windows: int, seed: int,
+def level0_unigram(vqvae: torch.nn.Module, windows: TokenWindows | WindowPairs, num_windows: int, seed: int,
                    batch_size: int = 256, codes: CodesCache | None = None) -> torch.Tensor:
     """Frequency of the first level's codes over `num_windows` random training windows.
 
     The generator does not predict the first level: sampling draws it from this distribution
     (stored in the export as `inference.level0_unigram`). With `codes` (the cached codes of
-    `windows`) the same windows' codes are read instead of encoded.
+    `windows`) the same windows' codes are read instead of encoded. With continuation (`windows` are
+    `WindowPairs`) it is counted on the successor windows; a continuation model predicts its first level
+    and does not use it.
     """
     device = next(vqvae.parameters()).device
     first_length, first_size = level_lengths(vqvae)[0], codebook_sizes(vqvae)[0]
@@ -95,16 +106,37 @@ class GeneratorTrainer(Trainer):
         self.vqvae, self.tokenizer_config, self.tokenizer_fingerprint = load_frozen_tokenizer(
             config.tokenizer.path, self.device
         )
+        self.continuation = bool(config.continuation.enabled)
         self.model = build_generator(self.vqvae, config.model)
-        require_supported(self.model)
+        require_supported(self.model, conditional=self.continuation)
         init_generator(self.model, str(config.train.init))
         self.model.to(self.device)
         lengths = level_lengths(self.vqvae)
-        self.predicted_lengths = lengths[1:]
+        self.predicted_lengths = predicted_lengths(self.vqvae, self.model)
         self.positions_per_window = sum(self.predicted_lengths)
         window_length = int(self.vqvae.context_length)
-        self.train_windows = open_windows(config.data, "train", window_length)
-        self.valid_windows = open_windows(config.data, "valid", window_length)
+        # with continuation: pairs of a prompt window and the window after it (the successor is what is learnt); with
+        # continuation.short_prompt_fraction also short pairs (a file's first tokens as the prompt, padded and masked)
+        self.short_prompts = self.continuation and float(config.continuation.short_prompt_fraction) > 0
+        self.prefix_pad_token_id = int(config.model.prefix_pad_token_id) if self.short_prompts else None
+        vocab = None
+        if self.short_prompts and float(config.continuation.short_prompt_line_end) > 0:
+            vocab = tokenizer_vocab(config.tokenizer.path)  # read once for both splits
+        self.train_windows = generator_windows(config, "train", window_length, vocab=vocab)
+        self.valid_windows = generator_windows(config, "valid", window_length, vocab=vocab)
+        for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
+            if self.short_prompts and pairs.short_count == 0:  # else sampling and evaluating them fail later
+                raise ValueError(
+                    f"continuation.short_prompt_fraction is {float(config.continuation.short_prompt_fraction)}, but "
+                    f"the {split} split has no short pairs: no story holds continuation.min_prompt_tokens "
+                    f"({int(config.continuation.min_prompt_tokens)}) tokens and {pairs.min_successor_tokens} more "
+                    f"(the successor's least tokens). Lower continuation.min_prompt_tokens or "
+                    f"continuation.min_successor_tokens, or set continuation.short_prompt_fraction: 0")
+        if self.short_prompts and self.processes.is_main:
+            for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
+                print(f"[generator] {split}: {pairs.full_count:,} full pairs, {pairs.short_count:,} short pairs "
+                      f"(prompts of {short_prompt_summary(pairs)})", flush=True)
+        self.init_record: dict | None = None
         self.eos_token_id = int(config.data.eos_token_id)
         corruption = config.train.corruption
         self.rates = corruption_rates(len(lengths) - 1, float(corruption.start), float(corruption.end))
@@ -145,6 +177,26 @@ class GeneratorTrainer(Trainer):
         return found["train"], found["valid"]
 
     def on_fresh_start(self) -> None:
+        if self.config.train.init_from:
+            model_config = OmegaConf.to_container(self.config.model, resolve=True)
+            self.init_record = init_from_checkpoint(
+                self.model, str(self.config.train.init_from), self.tokenizer_fingerprint, model_config,
+                weights=OmegaConf.select(self.config, "train.init_from_weights"))
+            if self.attention == "level":
+                level_layout(self.model)  # the mask the model attends with, checked again after the load
+            weights = {"ema": "its weight EMA", "raw": "its raw weights"}.get(
+                self.init_record.get("weights"), "it does not record whether raw or EMA")
+            if self.init_record.get("weights_ema"):
+                weights += f": {ema_text(self.init_record['weights_ema'])}"
+            print(f"[generator] weights from {self.init_record['path']} ({weights}); freshly initialised: "
+                  f"{', '.join(self.init_record['new_keys']) or 'none'}; buffers are this model's own "
+                  f"({', '.join(self.init_record['own_buffers'])})", flush=True)
+            if not self.init_record["tokenizer_fingerprint_recorded"]:
+                print(f"[generator] warning: {self.init_record['path']} does not record the tokenizer it was "
+                      f"trained on; make sure it is {self.config.tokenizer.path}", flush=True)
+            if not self.init_record["model_config_recorded"]:
+                print(f"[generator] warning: {self.init_record['path']} does not record its model config; only the "
+                      f"weight names and shapes were compared", flush=True)
         count = int(self.config.train.level0_unigram_windows)
         self.unigram = level0_unigram(self.vqvae, self.train_windows, count, int(self.config.seed),
                                       codes=self.train_codes)
@@ -177,7 +229,9 @@ class GeneratorTrainer(Trainer):
             self.weight_ema.update(self.model)
 
     def extra_state(self) -> dict:
+        init = {} if self.init_record is None else {"init_from": self.init_record}
         state = {
+            **init,
             "level0_unigram": self.unigram,
             "tokenizer_fingerprint": self.tokenizer_fingerprint,
             "tokenizer_path": str(Path(self.config.tokenizer.path).resolve()),
@@ -200,6 +254,7 @@ class GeneratorTrainer(Trainer):
                 f"(it was {state['tokenizer_path']})"
             )
         self.unigram = state["level0_unigram"]
+        self.init_record = state.get("init_from")
         self._load_weight_ema(state.get(EMA_STATE_KEY))
 
     def _load_weight_ema(self, saved: dict | None) -> None:
@@ -240,15 +295,24 @@ class GeneratorTrainer(Trainer):
             return self.model
         self.loss_from_hidden = self.loss_chunk_windows > 0
         return GeneratorForward(self.model, self.device, attention=self.attention,
-                                return_hidden=self.loss_from_hidden)
+                                return_hidden=self.loss_from_hidden, conditional=self.continuation)
 
-    def host_batch(self, step: int, micro: int, batch_size: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def host_batch(self, step: int, micro: int, batch_size: int) -> tuple[torch.Tensor | None, ...]:
         """Micro-batch `micro` of update `step` in host memory: its token windows (or with a codes cache the cached
         codes of the same windows) and its corruption draws (`corruption_replacements`, None without corruption).
+        With continuation the prompts of the same pairs come first: (prompts, successor windows or their codes,
+        corruption draws).
         Depends on nothing but its arguments: the windows are sampled statelessly and the corruption draws come
         from a generator of their own, seeded from (seed, update, micro-batch), so it may run ahead
         (`train.prefetch_batches`) and draws the same numbers as on time."""
-        if self.train_codes is None:
+        prompts = None
+        if self.continuation:
+            # the pairs of the same indices `TokenWindows.sample` would draw: prompts, and successors or their codes
+            indices = self.train_indices(step, micro, batch_size)
+            prompts = torch.from_numpy(self.train_windows.prompts(indices))
+            data = torch.from_numpy(self.train_windows.get(indices) if self.train_codes is None
+                                    else self.train_codes.get(indices))
+        elif self.train_codes is None:
             data = super().host_batch(step, micro, batch_size)
         else:
             data = torch.from_numpy(self.train_codes.get(self.train_indices(step, micro, batch_size)))
@@ -260,15 +324,26 @@ class GeneratorTrainer(Trainer):
             if self.processes.enabled:
                 rows = (self.processes.rank * batch_size, self.processes.world_size * batch_size)
             replacements = corruption_replacements(self.lengths, self.sizes, self.rates, noise, batch_size, rows)
+        if self.continuation:
+            return prompts, data, replacements
         return data, replacements
 
     def micro_batch_loss(self, batch: tuple[torch.Tensor, torch.Tensor | None], step: int,
                          micro: int) -> tuple[torch.Tensor, dict]:
-        data, replacements = batch
+        prompts = None
+        if self.continuation:
+            prompts, data, replacements = batch
+        else:
+            data, replacements = batch
         make = generator_inputs if self.train_codes is None else generator_inputs_from_codes
-        inputs, targets = make(self.vqvae, self.model, data, self.eos_token_id, self.rates, None, None, replacements)
+        inputs, targets = make(self.vqvae, self.model, data, self.eos_token_id, self.rates, None, None, replacements,
+                               prompts=prompts)
         with self.precision.autocast():
-            output = self.forward_model(inputs)
+            if self.short_prompts:
+                # every batch of a run with short prompts carries the mask (all False for full prompts): one graph
+                output = self.forward_model(inputs, prefix_pad_mask=prompts == self.prefix_pad_token_id)
+            else:
+                output = self.forward_model(inputs)
         # the hidden states (a `GeneratorForward` with the chunked loss) or the logits (the model itself; also
         # inside `eager_reference`, the eager model of `ncm-train benchmark --check-grads`)
         if self.loss_from_hidden:
@@ -291,6 +366,11 @@ class GeneratorTrainer(Trainer):
                 for start in range(0, len(indices), batch_size))
 
     def _validation_metrics(self) -> dict:
+        if self.continuation:
+            batch_size, max_windows = int(self.config.eval.batch_size), int(self.config.eval.max_windows)
+            return continuation_metrics(self.vqvae, self.model, self.valid_windows, self.eos_token_id,
+                                        self.precision, batch_size, max_windows, codes=self.valid_codes,
+                                        short_windows=max_windows if self.short_prompts else None)
         return generator_metrics(self.vqvae, self.model, self._validation_batches(), self.eos_token_id,
                                  self.precision, encoded=self.valid_codes is not None)
 
@@ -298,17 +378,30 @@ class GeneratorTrainer(Trainer):
         """Validation cross-entropy of the weights being trained; with a weight EMA also of the averaged
         weights, on the same windows (`valid_cross_entropy_ema`, a second pass). For that pass the average is
         copied into the model and the model's own weights are put back afterwards, bit for bit
-        (`WeightEma.swapped_into`)."""
+        (`WeightEma.swapped_into`). With continuation, the metrics of `continuation_metrics`; the averaged
+        weights add their cross-entropy (also after the first level) and their mismatched-prompt cross-entropy. With
+        short prompts (`continuation.short_prompt_fraction`) the `valid_short_*` metrics of the short validation pairs
+        follow, the averaged weights adding `valid_short_cross_entropy_ema` and its values by prompt length."""
         metrics = self._validation_metrics()
-        result = {
-            "valid_cross_entropy": metrics["cross_entropy"],
-            "valid_cross_entropy_by_level": metrics["cross_entropy_by_level"],
-            "valid_windows": metrics["windows"],
-        }
+        if self.continuation:
+            result = {f"valid_{name}": value for name, value in metrics.items() if name != "predicted_level_lengths"}
+        else:
+            result = {
+                "valid_cross_entropy": metrics["cross_entropy"],
+                "valid_cross_entropy_by_level": metrics["cross_entropy_by_level"],
+                "valid_windows": metrics["windows"],
+            }
         if self.weight_ema is not None:
             with self.weight_ema.swapped_into(self.model):
                 averaged = self._validation_metrics()
             result["valid_cross_entropy_ema"] = averaged["cross_entropy"]
             result["valid_cross_entropy_ema_by_level"] = averaged["cross_entropy_by_level"]
+            if self.continuation:
+                result["valid_cross_entropy_after_first_ema"] = averaged["cross_entropy_after_first"]
+                result["valid_mismatched_cross_entropy_ema"] = averaged["mismatched_cross_entropy"]
+            if self.short_prompts:
+                result["valid_short_cross_entropy_ema"] = averaged["short_cross_entropy"]
+                result["valid_short_cross_entropy_by_prompt_length_ema"] = \
+                    averaged["short_cross_entropy_by_prompt_length"]
         return result
 

@@ -1,4 +1,5 @@
-"""Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark`.
+"""Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark |
+continue | continue-eval | ruby-eval`.
 
 Training also runs as several processes on the GPUs of one machine:
 `torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`."""
@@ -53,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="with --generator-run: which weights to export, the trained ones (raw) or their "
                              "running average (ema, of a run trained with train.ema.enabled=true; refused when "
                              "the checkpoint holds none). Default: ema when the checkpoint holds one, else raw")
+    export.add_argument("--no-data-samples", dest="data_samples", action="store_false",
+                        help="with --generator-run of a continuation run: leave out prompts.pickle and "
+                             "references.pickle (16 real validation windows, readable with the exported BPE). "
+                             "Use it for an export of private data you publish; upstream generate.py then has no "
+                             "prompts for it (ncm-train continue still works)")
     export.add_argument("--overwrite-tokenizer", action="store_true",
                         help="write tokenizer.pt even when the directory holds a generator.pt trained on other "
                              "tokenizer weights (that generator.pt then no longer matches)")
@@ -140,6 +146,51 @@ def build_parser() -> argparse.ArgumentParser:
                        help="after each compiled variant, compare one accumulated update's gradients and loss "
                             "with eager's (dropout off); the row says grads ok or grads MISMATCH")
     bench.add_argument("overrides", nargs="*", help="config overrides for every variant")
+
+    cont = commands.add_parser(
+        "continue", help="continue a text with an exported continuation model: its last window is the prompt, the "
+                         "next window is sampled and decoded")
+    cont.add_argument("--checkpoint-dir", required=True, help="export directory of a continuation run")
+    source = cont.add_mutually_exclusive_group(required=True)
+    source.add_argument("--prompt-file", help="text file to continue")
+    source.add_argument("--prompt", help="text to continue")
+    source.add_argument("--prompts-jsonl",
+                        help="JSONL file of prompts to continue, one JSON object per line with name and prompt (as "
+                             "MultiPL-E's problems); needs --out, written as JSONL {name, completions: [...]}, the "
+                             "continuations without the prompt")
+    cont.add_argument("--samples", type=int, default=1, help="continuations of the same prompt (default 1)")
+    cont.add_argument("--batch-size", type=int,
+                      help="samples drawn at a time (default: all samples of a prompt at once); the samples depend "
+                           "on it: the same seed with another batch size gives other samples")
+    cont.add_argument("--windows", type=int, default=1,
+                      help="windows to write, each prompted by the one before (default 1; stops at the end token)")
+    cont.add_argument("--seed", type=int, default=7)
+    cont.add_argument("--temperature", type=float, help="default: the export's generation.temperature; 0 = greedy")
+    cont.add_argument("--top-k", type=int)
+    cont.add_argument("--top-p", type=float)
+    cont.add_argument("--device", default="auto")
+    cont.add_argument("--precision", default="fp32", choices=["fp32", "bf16"], help="bf16 is used on CUDA only")
+    cont.add_argument("--out", help="also write the result as JSON; with --prompts-jsonl the completions as JSONL "
+                                    "(required, refused if it exists) and the run's summary as <out>.meta.json")
+
+    cont_eval = commands.add_parser(
+        "continue-eval", help="continuation metrics of an exported continuation model on a config's validation "
+                              "pairs: cross-entropy given the prompt (and a mismatched one), an unconditional "
+                              "baseline, and greedy continuations against the real next windows")
+    cont_eval.add_argument("--checkpoint-dir", required=True, help="export directory of a continuation run")
+    cont_eval.add_argument("--config", required=True, help="the continuation config: its validation pairs")
+    cont_eval.add_argument("--baseline", help="export directory of an unconditional generator of the same tokenizer")
+    cont_eval.add_argument("--max-windows", type=int, default=256, help="pairs for the cross-entropy (0 = all)")
+    cont_eval.add_argument("--greedy-windows", type=int, default=64, help="pairs for the greedy continuations")
+    cont_eval.add_argument("--batch-size", type=int, default=16)
+    cont_eval.add_argument("--device", default="auto")
+    cont_eval.add_argument("--precision", default="fp32", choices=["auto", "bf16", "fp16", "fp32"])
+    cont_eval.add_argument("--out", help="also write the numbers as JSON")
+    cont_eval.add_argument("overrides", nargs="*", help="config overrides")
+
+    from ncm_train.ruby_eval.cli import add_parser as add_ruby_eval
+
+    add_ruby_eval(commands)
     return parser
 
 
@@ -228,12 +279,60 @@ def _run(args: argparse.Namespace) -> None:
         print(format_table(results), flush=True)
         if args.out:
             write_results(results, args.out)
+    elif args.command == "continue" and args.prompts_jsonl:
+        _continue_jsonl(args)
+    elif args.command == "continue":
+        from pathlib import Path
+
+        from ncm_train.continuation import continue_prompt, load_runtime
+
+        try:
+            # a text file's final line break is not part of the prompt
+            text = Path(args.prompt_file).read_text(encoding="utf-8").rstrip("\r\n") if args.prompt_file \
+                else args.prompt
+            for name in ("samples", "windows", "batch_size"):
+                if getattr(args, name) is not None and getattr(args, name) < 1:
+                    raise ValueError(f"--{name.replace('_', '-')} must be at least 1")
+            runtime = load_runtime(args.checkpoint_dir, args.device, args.precision)
+            result = continue_prompt(runtime, text, samples=args.samples, windows=args.windows, seed=args.seed,
+                                     temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
+                                     batch_size=args.batch_size)
+        except (FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train continue: {error}") from error
+        if result["note"]:
+            print(f"[continue] note: {result['note']}", flush=True)
+        print(f"[prompt] {result['prompt']}", flush=True)
+        for number, sample in enumerate(result["continuations"], 1):
+            print(f"[continuation {number}] {sample['text']}", flush=True)
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    elif args.command == "continue-eval":
+        from pathlib import Path
+
+        from ncm_train.config import load_config
+        from ncm_train.continuation import evaluate_export
+
+        try:
+            config = load_config(args.config, args.overrides)
+            result = evaluate_export(args.checkpoint_dir, config, baseline=args.baseline,
+                                     max_windows=args.max_windows, greedy_windows=args.greedy_windows,
+                                     batch_size=args.batch_size, device=args.device, precision=args.precision)
+        except (FileNotFoundError, ValueError, NotImplementedError) as error:
+            raise SystemExit(f"ncm-train continue-eval: {error}") from error
+        print(json.dumps(result, indent=2), flush=True)
+        if args.out:
+            Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    elif args.command == "ruby-eval":
+        from ncm_train.ruby_eval.cli import run as run_ruby_eval
+
+        run_ruby_eval(args)
     elif args.command == "export":
         from ncm_train.export import export
 
         try:
             export(args.out, tokenizer_run=args.tokenizer_run, generator_run=args.generator_run,
-                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer, weights=args.weights)
+                   overwrite_tokenizer=args.overwrite_tokenizer, tokenizer=args.tokenizer, weights=args.weights,
+                   data_samples=args.data_samples)
         except (FileExistsError, FileNotFoundError, ValueError) as error:
             raise SystemExit(f"ncm-train export: {error}") from error
     else:
@@ -255,6 +354,81 @@ def _run(args: argparse.Namespace) -> None:
         print(format_report(result))
         if args.out:
             write_report(result, args.out)
+
+
+def completion_line(record: dict) -> str:
+    """One JSONL line of the completions file. ASCII-escaped: a raw U+2028, U+2029 or U+0085 inside a completion
+    would be a line break to readers that split with str.splitlines()."""
+    return json.dumps(record) + "\n"
+
+
+def _continue_jsonl(args: argparse.Namespace) -> None:
+    """`ncm-train continue --prompts-jsonl`: completions of every prompt of a file, as JSONL, then a summary, printed
+    and written beside it as `<out>.meta.json`. The completions go to `<out>.<pid>-<random>.partial` first and are
+    renamed to `<out>` when every prompt is done, so a failed run leaves no file that looks finished and does not
+    block the retry. The name is the run's own: two runs started on one `--out` never write into one file."""
+    import os
+    import secrets
+    import time
+
+    from ncm_train.continuation import continue_jsonl, load_runtime, read_prompts
+
+    out = Path(args.out) if args.out else None
+    try:
+        if out is None:
+            raise ValueError("--prompts-jsonl needs --out (the completions file)")
+        meta = out.with_name(out.name + ".meta.json")
+        partial = out.with_name(f"{out.name}.{os.getpid()}-{secrets.token_hex(3)}.partial")
+        for path in (out, meta):
+            if path.exists():
+                raise FileExistsError(f"Output already exists: {path}")
+        for name in ("samples", "windows", "batch_size"):
+            if getattr(args, name) is not None and getattr(args, name) < 1:
+                raise ValueError(f"--{name.replace('_', '-')} must be at least 1")
+        prompts = read_prompts(args.prompts_jsonl)
+        runtime = load_runtime(args.checkpoint_dir, args.device, args.precision)
+        # checks the sampling settings and encodes every prompt now: a bad flag or an empty prompt writes nothing
+        records = continue_jsonl(runtime, prompts, samples=args.samples, windows=args.windows, seed=args.seed,
+                                 temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
+                                 batch_size=args.batch_size)
+    except (FileExistsError, FileNotFoundError, ValueError) as error:
+        raise SystemExit(f"ncm-train continue: {error}") from error
+    length = int(runtime.config.model.prefix_len)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    started, padded, longer, mismatched = time.monotonic(), 0, 0, 0
+    try:
+        with partial.open("x", encoding="utf-8") as stream:
+            for number, record in enumerate(records, 1):
+                stream.write(completion_line(record))
+                stream.flush()
+                padded += int(record["padded"])
+                longer += int(record["prompt_tokens"] > length)
+                mismatched += record["whitespace_mismatch"]
+                print(f"[continue] {number}/{len(prompts)} {record['name']}: {record['prompt_tokens']} prompt tokens"
+                      f"{' (padded)' if record['padded'] else ''}", file=sys.stderr, flush=True)
+    except ValueError as error:
+        raise SystemExit(f"ncm-train continue: {error} (partial completions in {partial})") from error
+    if out.exists():
+        raise SystemExit(f"ncm-train continue: {out} appeared while running; the completions are in {partial}")
+    partial.rename(out)
+    if padded:
+        print(f"[continue] note: {padded} of {len(prompts)} prompts have fewer than the {length} tokens the model was "
+              f"trained with; they are padded at the end and the result may be worse", file=sys.stderr, flush=True)
+    if mismatched:
+        print(f"[continue] note: {mismatched} of {len(prompts) * args.samples} samples do not start with their "
+              f"prompt's trailing whitespace; kept as written", file=sys.stderr, flush=True)
+    provenance = runtime.provenance
+    summary = {"prompts": len(prompts), "samples_per_prompt": args.samples,
+               "batch_size": min(args.batch_size or args.samples, args.samples), "windows": args.windows,
+               "seed": args.seed,
+               "window_tokens": length, "padded_prompts": padded, "prompts_cut_to_last_window": longer,
+               "whitespace_mismatch_samples": mismatched,
+               "sampling": {key: runtime.sampling[key] for key in ("temperature", "top_k", "top_p")},
+               **provenance, "prompts_jsonl": str(args.prompts_jsonl), "out": str(out),
+               "seconds": round(time.monotonic() - started, 1)}
+    with meta.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary), flush=True)
 
 
 def _generate(args: argparse.Namespace) -> None:

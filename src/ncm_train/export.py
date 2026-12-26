@@ -8,6 +8,11 @@
     <out>/config.yaml      the upstream model config (task, checkpoints, data, model, tokenizer, generation)
     <out>/generation.yaml  a config for upstream `generate.py` that points at config.yaml
     <out>/<pre-tokenizer files>, e.g. the BPE vocabulary and merges
+    <out>/prompts.pickle, references.pickle
+                           continuation runs only: validation prompts and the windows that follow them, as token
+                           ids, the inputs of upstream `generate.py` (its `data.test` and `data.test_refs`).
+                           Real windows of the run's validation data, readable with the shipped BPE: left out with
+                           `data_samples=False` (--no-data-samples), for an export of private data you publish
 
 `tokenizer_fingerprint` and `weights` are the keys the official files do not have; upstream ignores
 them. The first is a hash of the weights of the tokenizer the generator was trained on: `ncm-train
@@ -16,7 +21,9 @@ together. The second says which weights `model` holds: `raw`, the weights the op
 `ema`, their running average (`train.ema`; then `weights_ema` holds its decay, warm-up and number of
 updates; the decay and warm-up are those of the session that wrote the checkpoint, and a resume may have
 changed them along the way). The `model` state dict has the same keys either way. A run with an EMA is exported with the
-averaged weights unless `--weights raw`; a run without one has raw weights only.
+averaged weights unless `--weights raw`; a run without one has raw weights only. A continuation run trained with short
+prompts (`continuation.short_prompt_fraction` above 0) also records `short_prompts` ({fraction, min_prompt_tokens,
+line_end}), so `ncm-train continue` knows a padded prompt of at least that many tokens is one it was trained on.
 
 A generator export needs the tokenizer the run was trained on. It is taken from `--tokenizer` when
 given, else from the export directory, else from the path the run recorded (absolute), the path
@@ -40,6 +47,7 @@ from __future__ import annotations
 
 import copy
 import os
+import pickle
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +70,11 @@ RELATIVE_PATH_KEY = "tokenizer_relative_path"
 WEIGHTS_KEY = "weights"            # in generator.pt's `inference`: which weights `model` holds
 WEIGHTS_EMA_KEY = "weights_ema"    # with `ema`: {decay, warmup, updates} of the average
 WEIGHT_CHOICES = ("raw", "ema")
+SHORT_PROMPTS_KEY = "short_prompts"  # in generator.pt's `inference`, runs trained with short prompts only
+# Continuation exports: validation prompts for upstream `generate.py` (how many, and the file names).
+CONTINUATION_PROMPTS = 16
+PROMPTS_FILE = "prompts.pickle"
+REFERENCES_FILE = "references.pickle"
 STAGED_SUFFIX = ".staged"
 # The pre-tokenizer settings upstream rewrites to files inside the checkpoint directory,
 # and the name each file has under `checkpoints`.
@@ -75,9 +88,13 @@ class _Staged:
     payloads: dict[str, dict] = field(default_factory=dict)  # file name -> torch payload
     copies: dict[str, Path] = field(default_factory=dict)    # file name -> file to copy
     texts: dict[str, str] = field(default_factory=dict)      # file name -> text
+    blobs: dict[str, bytes] = field(default_factory=dict)    # file name -> bytes
+    removes: list[str] = field(default_factory=list)          # file names to delete from the directory
+    removed: list[str] = field(default_factory=list)          # those of `removes` that were there (install)
 
     def install(self, out_dir: Path) -> None:
-        """Write everything under temporary names, then rename into place."""
+        """Write everything under temporary names, then rename into place; then delete the files of `removes`
+        the directory holds (those deleted are in `removed`)."""
         out_dir.mkdir(parents=True, exist_ok=True)
         staged = []
         try:
@@ -90,6 +107,9 @@ class _Staged:
             for name, text in self.texts.items():
                 staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
                 staged[-1][0].write_text(text, encoding="utf-8")
+            for name, blob in self.blobs.items():
+                staged.append((out_dir / (name + STAGED_SUFFIX), out_dir / name))
+                staged[-1][0].write_bytes(blob)
         except BaseException:
             for temporary, _ in staged:
                 temporary.unlink(missing_ok=True)
@@ -108,6 +128,10 @@ class _Staged:
                 f"replaced: {', '.join(replaced) or 'none'}. Not replaced: {', '.join(pending)}. The "
                 f"directory may now hold files of two exports; run the export again."
             ) from error
+        for name in self.removes:
+            if (out_dir / name).is_file():
+                (out_dir / name).unlink()
+                self.removed.append(name)
 
 
 def _activate_upstream(checkpoint: dict, what: str) -> None:
@@ -345,12 +369,47 @@ def ema_text(record: dict) -> str:
     return f"decay {record['decay']}{' with warm-up' if record['warmup'] else ''}, {record['updates']} updates"
 
 
+def short_prompt_record(config: dict) -> dict | None:
+    """What `generator.pt` records of a run trained with short prompts (`continuation.short_prompt_fraction` above
+    0), for `ncm-train continue`: the share and the least prompt length. None for every other run (its export is as
+    before)."""
+    continuation = config.get("continuation") or {}
+    fraction = float(continuation.get("short_prompt_fraction") or 0.0)
+    if not continuation.get("enabled") or fraction <= 0:
+        return None
+    return {"fraction": fraction, "min_prompt_tokens": int(continuation["min_prompt_tokens"]),
+            "line_end": float(continuation["short_prompt_line_end"])}
+
+
+def _continuation_inputs(config: dict, window_length: int) -> tuple[list, list] | None:
+    """The first `CONTINUATION_PROMPTS` validation pairs of a continuation run, as upstream `generate.py` reads its
+    inputs: prompts (token ids) and references (the successor's tokens of the story). None, with a warning, when the
+    run's validation data cannot be read here."""
+    from ncm_train.data import generator_windows
+
+    try:
+        pairs = generator_windows(OmegaConf.create(config), "valid", window_length, short_prompts=False)
+    except (OSError, ValueError) as error:
+        print(f"[export] warning: no {PROMPTS_FILE} written, the run's validation data cannot be read ({error}); "
+              f"upstream generate.py needs prompts for a continuation model (or use `ncm-train continue`)",
+              flush=True)
+        return None
+    indices = pairs.evaluation_indices(CONTINUATION_PROMPTS)
+    prompts = [row.tolist() for row in pairs.prompts(indices)]
+    references = [row[:count].tolist() for row, count in zip(pairs.get(indices), pairs.successor_lengths(indices),
+                                                               strict=True)]
+    return prompts, references
+
+
 def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer: dict | None = None,
-                     given_tokenizer: str | Path | None = None, weights: str = "raw") -> None:
+                     given_tokenizer: str | Path | None = None, weights: str = "raw",
+                     data_samples: bool = True) -> None:
     """Collect the files of a generator export into `staged`. `tokenizer` is the payload of a
     tokenizer exported in the same call; without it the tokenizer is looked up (`given_tokenizer`
     first: the --tokenizer option). `weights` (`_choose_weights`): `raw` exports the checkpoint's model as
-    it is, `ema` the same state dict with the trainable parameters replaced by their running average."""
+    it is, `ema` the same state dict with the trainable parameters replaced by their running average.
+    `data_samples` False: a continuation export without the validation prompts and references (and without
+    `data` / `data_dir` pointing at them); those files are deleted from `out_dir` on install."""
     config, extra = checkpoint["config"], checkpoint["extra"]
     if tokenizer is None:
         tokenizer = _stage_existing_tokenizer(out_dir, checkpoint, staged, given=given_tokenizer)
@@ -373,16 +432,35 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
         FINGERPRINT_KEY: extra["tokenizer_fingerprint"],
         WEIGHTS_KEY: weights,
     }
+    short = short_prompt_record(config)
+    if short is not None:
+        inference[SHORT_PROMPTS_KEY] = short
     if weights == "ema":
         # through the model, so the keys, the buffers and any shared parameter are the raw state dict's
         state = averaged_state(model, extra[EMA_STATE_KEY])
         inference[WEIGHTS_EMA_KEY] = _ema_record(checkpoint)
 
     staged.payloads[GENERATOR_FILE] = {"model": state, "inference": inference}
+    data, data_dir = {}, {}
+    if not data_samples:  # and none left in the directory by an earlier export into it
+        staged.removes += [PROMPTS_FILE, REFERENCES_FILE]
+    if (config.get("continuation") or {}).get("enabled") and not data_samples:
+        print(f"[export] no {PROMPTS_FILE} / {REFERENCES_FILE} written (--no-data-samples): upstream generate.py "
+              f"has no prompts for this continuation model; use `ncm-train continue`", flush=True)
+    elif (config.get("continuation") or {}).get("enabled"):
+        inputs = _continuation_inputs(config, int(tokenizer_config["vqvae"]["context_length"]))
+        if inputs is not None:
+            staged.blobs[PROMPTS_FILE] = pickle.dumps(inputs[0])
+            staged.blobs[REFERENCES_FILE] = pickle.dumps(inputs[1])
+            data = {"test": PROMPTS_FILE, "test_refs": REFERENCES_FILE}
+            data_dir = {"data_dir": str(out_dir.resolve())}
+            print(f"[export] warning: {PROMPTS_FILE} and {REFERENCES_FILE} contain {len(inputs[0])} windows of your "
+                  f"validation data (readable with the exported BPE); do not upload this export if the data is "
+                  f"private. Leave them out with --no-data-samples", flush=True)
     full_config = {
         "task": config["task"],
         "checkpoints": files,
-        "data": {},
+        "data": data,
         "model": model_config,
         "tokenizer": tokenizer_config,
         "generation": generation,
@@ -393,6 +471,7 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
     staged.texts[GENERATION_FILE] = OmegaConf.to_yaml(OmegaConf.create({
         "model_config": CONFIG_FILE,
         "checkpoint_dir": str(out_dir.resolve()),
+        **data_dir,
         "samples": 4,
         "batch_size": 4,
         "seed": 7,
@@ -401,19 +480,23 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
 
 
 def _report(out_dir: Path, staged: _Staged) -> None:
-    names = [*staged.payloads, *staged.copies, *staged.texts]
+    names = [*staged.payloads, *staged.copies, *staged.texts, *staged.blobs]
     print(f"[export] wrote {', '.join(names)} into {out_dir}", flush=True)
+    if staged.removed:
+        print(f"[export] removed {', '.join(staged.removed)} from {out_dir} (left by an earlier export; "
+              f"--no-data-samples)", flush=True)
     if GENERATION_FILE in staged.texts:
         print(
             f"[export] note: {GENERATION_FILE} names this directory by its absolute path. After copying or "
-            f"moving the export, pass --checkpoint-dir <new place> to upstream generate.py.",
+            f"moving the export, pass --checkpoint-dir <new place> to upstream generate.py"
+            f"{' (and --data-dir <new place>: the prompts are there)' if PROMPTS_FILE in staged.blobs else ''}.",
             flush=True,
         )
 
 
 def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
            generator_run: str | Path | None = None, overwrite_tokenizer: bool = False,
-           tokenizer: str | Path | None = None, weights: str | None = None) -> None:
+           tokenizer: str | Path | None = None, weights: str | None = None, data_samples: bool = True) -> None:
     """Export a tokenizer run, a generator run, or both into `out_dir`.
 
     With both, the generator run must have been trained on that tokenizer run; this is checked
@@ -423,7 +506,9 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
     hold the weights the generator was trained on. `weights` (--weights) chooses the generator's
     weights: `raw`, or `ema` (the weight EMA of a run trained with `train.ema`, refused when the
     checkpoint holds none); None takes the EMA when there is one, else the raw weights. The choice is
-    printed and written into `generator.pt`.
+    printed and written into `generator.pt`. `data_samples` False (--no-data-samples) leaves out the
+    validation prompts and references a continuation export otherwise carries (real windows of the data), and
+    deletes those an earlier export left in `out_dir`.
     """
     if tokenizer_run is None and generator_run is None:
         raise ValueError("Nothing to export: give a tokenizer run, a generator run, or both")
@@ -432,6 +517,8 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
                          "and without --tokenizer-run")
     if weights is not None and generator_run is None:
         raise ValueError("--weights chooses the weights of a generator run: give it with --generator-run")
+    if not data_samples and generator_run is None:
+        raise ValueError("--no-data-samples is about a generator run's export: give it with --generator-run")
     given_tokenizer = tokenizer
     out_dir = Path(out_dir)
     tokenizer = _run_checkpoint(tokenizer_run, "tokenizer") if tokenizer_run is not None else None
@@ -451,7 +538,7 @@ def export(out_dir: str | Path, tokenizer_run: str | Path | None = None,
             tokenizer, out_dir, overwrite=overwrite_tokenizer, replaces_generator=generator is not None)
     if generator is not None:
         _stage_generator(generator, out_dir, staged, tokenizer=payload, given_tokenizer=given_tokenizer,
-                         weights=weights)
+                         weights=weights, data_samples=data_samples)
     staged.install(out_dir)
     generator_path = out_dir / GENERATOR_FILE
     if tokenizer is not None and generator is None and generator_path.is_file():
@@ -467,7 +554,7 @@ def export_tokenizer(run: str | Path, out_dir: str | Path, overwrite: bool = Fal
 
 
 def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path | None = None,
-                     weights: str | None = None) -> Path:
+                     weights: str | None = None, data_samples: bool = True) -> Path:
     """Write `generator.pt`, `config.yaml` and `generation.yaml` of a generator run into `out_dir`.
 
     `out_dir` must already hold the tokenizer the generator was trained on, or that tokenizer must be
@@ -475,5 +562,5 @@ def export_generator(run: str | Path, out_dir: str | Path, tokenizer: str | Path
     from the current directory): it is then copied in, with its pre-tokenizer files. `weights`: see
     `export`.
     """
-    export(out_dir, generator_run=run, tokenizer=tokenizer, weights=weights)
+    export(out_dir, generator_run=run, tokenizer=tokenizer, weights=weights, data_samples=data_samples)
     return Path(out_dir) / GENERATOR_FILE

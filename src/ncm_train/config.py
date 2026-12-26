@@ -111,7 +111,19 @@ generation:             # written into the export
   top_p: 1.0
   cfg_scale: 0.0
 export_eval: {}         # written into the export as upstream's `eval` block (for upstream evaluate.py)
+continuation:
+  enabled: false        # true: the prefix is the window before (the prompt), the generator writes the next one
+  min_successor_tokens: null  # tokens of the story the next window must hold (its end token counts); null = a
+                              # full window; fewer than the window length are filled with data.pad_token_id
+  short_prompt_fraction: 0.0  # share of training pairs with a short prompt: a file's first L tokens (L below the
+                              # window), padded with model.prefix_pad_token_id and masked; 0 = full prompts only
+  min_prompt_tokens: 16       # least L of a short prompt
+  short_prompt_line_end: 0.9  # probability of cutting a short prompt at a line end (as `continue --prompts-jsonl`
+                              # cuts a prompt), when the file has one; else anywhere. Reads the tokenizer's BPE vocab
 train:
+  init_from: null            # a generator run, checkpoint or export to start from (fresh starts only)
+  init_from_weights: null    # which of its weights: null = its weight EMA when it has one, else its raw weights;
+                             # ema | raw = those, refused when the source does not hold them
   prefetch_batches: true     # prepare the next batch (windows or codes, corruption draws) while the current one runs
   level_attention: false     # true: attention level by level in training (same math and dropout)
   flex_attention: false      # true: FlexAttention in training (needs model.dropout 0 and CUDA)
@@ -278,6 +290,14 @@ LEGACY_VALUES = {
         "train.ema.decay": 0.999,
         "train.ema.warmup": True,
         "train.ema.device": "cpu",
+        "train.init_from": None,
+        "train.init_from_weights": None,
+        "continuation.enabled": False,
+        "continuation.min_successor_tokens": None,
+        # no short prompts before continuation.short_prompt_fraction; with it 0 the other two keys do nothing
+        "continuation.short_prompt_fraction": 0.0,
+        "continuation.min_prompt_tokens": 16,
+        "continuation.short_prompt_line_end": 0.9,
     },
 }
 # Keys whose absence changes nothing whatever their default is: filled with today's default.
@@ -359,7 +379,8 @@ def _validate(config: DictConfig) -> None:
     from ncm_train.schedule import SHAPES
 
     blocks = ["data", "data.window", "train", "train.lr", "train.optimizer", "log", "checkpoint", "eval", "upstream"]
-    blocks += ["train.kmeans_init"] if config.stage == "tokenizer" else ["tokenizer", "train.corruption", "train.ema"]
+    blocks += ["train.kmeans_init"] if config.stage == "tokenizer" else ["tokenizer", "train.corruption", "train.ema",
+                                                                         "continuation"]
     for key in blocks:
         value = OmegaConf.select(config, key)
         if not isinstance(value, DictConfig):
@@ -480,6 +501,16 @@ def _validate(config: DictConfig) -> None:
         codes_dir = OmegaConf.select(config, "data.codes_dir")
         if codes_dir is not None and (not isinstance(codes_dir, str) or not codes_dir):
             raise ValueError(f"data.codes_dir must be a directory path or null, got {codes_dir!r}")
+        init_from = OmegaConf.select(config, "train.init_from")
+        if init_from is not None and (not isinstance(init_from, str) or not init_from):
+            raise ValueError(f"train.init_from must be a path or null, got {init_from!r}")
+        init_weights = OmegaConf.select(config, "train.init_from_weights")
+        if init_weights not in (None, "ema", "raw"):
+            raise ValueError(f"train.init_from_weights must be ema, raw or null, got {init_weights!r}")
+        if init_weights is not None and init_from is None:
+            raise ValueError(f"train.init_from_weights {init_weights} needs train.init_from (a run, checkpoint or "
+                             f"export to start from); without it the run starts from random weights")
+        _validate_continuation(config)
         _number(config, "train.corruption.start", minimum=0, maximum=1)
         _number(config, "train.corruption.end", minimum=0, maximum=1)
         _number(config, "train.loss_alpha")
@@ -493,6 +524,39 @@ def _validate(config: DictConfig) -> None:
         if float(config.train.ema.decay) >= 1:
             raise ValueError(f"train.ema.decay must be below 1, got {config.train.ema.decay!r}")
         _choice(config, "train.ema.device", EMA_DEVICES)
+
+
+def _validate_continuation(config: DictConfig) -> None:
+    """The continuation block. What needs the tokenizer (the window length) is checked when the trainer builds."""
+    enabled = OmegaConf.select(config, "continuation.enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError(f"continuation.enabled must be true or false, got {enabled!r}")
+    _number(config, "continuation.min_successor_tokens", minimum=1, whole=True, optional=True)
+    _number(config, "continuation.short_prompt_fraction", minimum=0, maximum=1)
+    _number(config, "continuation.min_prompt_tokens", minimum=1, whole=True)
+    _number(config, "continuation.short_prompt_line_end", minimum=0, maximum=1)
+    short = float(config.continuation.short_prompt_fraction) > 0
+    if not enabled:
+        if short:
+            raise ValueError("continuation.short_prompt_fraction needs continuation.enabled: true (short prompts are "
+                             "prompts of continuation pairs)")
+        return
+    if short and OmegaConf.select(config, "model.prefix_pad_token_id") is None:
+        raise ValueError("continuation.short_prompt_fraction needs model.prefix_pad_token_id: short prompts are padded "
+                         "with it, and generation masks the prompt positions holding it")
+    if short and int(config.continuation.min_prompt_tokens) >= int(OmegaConf.select(config, "model.prefix_len")):
+        raise ValueError(f"continuation.min_prompt_tokens ({config.continuation.min_prompt_tokens}) must be below "
+                         f"model.prefix_len ({OmegaConf.select(config, 'model.prefix_len')}): a short prompt is "
+                         f"shorter than the window")
+    if config.data.window.mode != "story_start":
+        raise ValueError(f"continuation needs data.window.mode story_start (pairs of windows of one story), got "
+                         f"{config.data.window.mode!r}")
+    if not OmegaConf.select(config, "model.predict_level0", default=False):
+        raise ValueError("continuation needs model.predict_level0: true: the first level of the next window is "
+                         "predicted from the prompt, not drawn from the unigram")
+    _number(config, "model.prefix_len", minimum=1, whole=True)
+    if config.train.flex_attention:
+        raise ValueError("continuation does not support train.flex_attention yet; use train.level_attention")
 
 
 def _unknown_keys(defaults: DictConfig, config: DictConfig, prefix: str = "") -> list[str]:

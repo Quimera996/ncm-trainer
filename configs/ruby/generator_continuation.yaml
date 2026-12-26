@@ -1,0 +1,135 @@
+# Ruby continuation: given one 128-token window of a Ruby file (the prompt), write the next 128-token window
+# (128 + 128 = 256 tokens). configs/tinystories/generator_continuation.yaml on the Ruby setup of
+# generator.yaml: same data, frozen compressor (BPE 8,192), about 100M generator, short recipe (10,000
+# updates x 1,024 pairs).
+# The prefix is window k's 128 tokens (upstream's raw_token_prefix); the first level of window k+1 is predicted
+# from it (predict_level0). Started from the unconditional Ruby generator (train.init_from: its weight EMA when
+# that run has one, else its raw weights; train.init_from_weights picks explicitly). Weight EMA on, decay 0.999.
+# Pairs: window k+1 of a file after a full window k of the same file, cut from the file's first token, holding
+# at least 32 tokens of the file (the rest <|pad|>); and short pairs (continuation.short_prompt_fraction, below).
+# Files come from the EOS that ends each one (data.*_offsets: null): the *_offsets_full/pad.npy files list
+# window starts, not file starts. Files under 128 + 32 tokens give no full pair, under 16 + 32 no short one.
+# Data layout: docs/ruby.md.
+stage: generator
+task: ruby
+seed: 42
+device: auto
+run_dir: runs/ruby/generator_continuation
+tokenizer:
+  path: artifacts/ruby-compressor/tokenizer.pt   # the exported Ruby compressor, frozen
+data:
+  train_bin: data/ruby/train_bpe_8192.bin
+  valid_bin: data/ruby/valid_bpe_8192.bin
+  dtype: uint16                     # the .bin files are flat uint16 token ids
+  train_offsets: null               # files found from their EOS (one per file, none inside)
+  valid_offsets: null
+  eos_token_id: 0                   # <|endoftext|>, ends every file
+  pad_token_id: 1                   # <|pad|>, never occurs in the stream
+  # Files are cut into windows from their first token; continuation takes its pairs from them (short_stories is
+  # not used for pairs).
+  window:
+    mode: story_start
+    short_stories: skip
+  codes_dir: null                   # the frozen compressor encodes each batch (encode-codes works on pairs too)
+continuation:
+  enabled: true
+  min_successor_tokens: 32          # window k+1 holds at least 32 tokens of the file; the rest is <|pad|>
+  # Short prompts: MultiPL-E prompts are file starts, all of mbpp-rb and 43 % of humaneval-rb under 128 tokens
+  # (padded and masked). Half the pairs: a file's first 16..127 tokens as the prompt (padded with <|pad|>), cut at a
+  # line end 9 times in 10 (as `continue --prompts-jsonl` cuts a prompt: its final "\n" held back), the next 128
+  # tokens as the window; the other half full prompts, as before (general continuation, long humaneval prompts).
+  short_prompt_fraction: 0.5
+  min_prompt_tokens: 16             # shortest MultiPL-E prompt: 20 tokens (mbpp-rb)
+  short_prompt_line_end: 0.9
+# Upstream generator block, as in upstream config/eval/tinystories.yaml (paper Table 6), with context_length,
+# prefix_len and predict_level0 set for continuation (as configs/tinystories/generator_continuation.yaml).
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+model:
+  n_layer: 12
+  n_head: 12
+  bias: true
+  dropout: 0.1
+  n_embd: 768
+  context_length: 256                 # the prompt window and the window written
+  prefix_len: 128                     # the prompt: window k's tokens (the window length)
+  raw_token_prefix: true
+  prefix_pad_token_id: 1              # <|pad|>: short prompts are padded with it and masked
+  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]
+  predict_level0: true                # the first level is predicted from the prompt, not drawn
+  attn_pattern: block_diagonal
+  use_positional_encoding: true
+  use_level_encoding: true
+  use_rope: true
+  rope_base: 100000
+  use_qk_norm: true
+  ctx_encoder:
+    enabled: false
+  use_flex_attention: false
+  query_level0: false
+  tie_heads_to_codebook: true
+  tie_heads_learn_scale: true
+# Taken from upstream config/eval/tinystories.yaml, MIT licence: see licenses/ncm-MIT.txt.
+generation:                         # sampling defaults written into the export
+  temperature: 1.0
+  top_k: 0
+  top_p: 1.0
+  cfg_scale: 0.0
+# No `eval` block in the export: upstream's Gen. PPL evaluation samples unconditionally, which a continuation
+# model cannot do (it needs a prompt). Measure it with `ncm-train continue-eval` and pass@k (docs/ruby.md).
+export_eval: {}
+train:
+  max_steps: 10000
+  global_batch_size: 1024
+  # Attention one level at a time: same math, +28 % on the 4070 (check 3), measured WITHOUT short prompts. With
+  # short_prompt_fraction > 0 every micro-batch carries the prompt padding mask, so every attention call gets an
+  # attn_mask and CUDA cannot use the flash kernel: the speed-up, and the time and cost of this run, are not
+  # measured with short prompts on. Measure them before a long run:
+  #   ncm-train benchmark --config configs/ruby/generator_continuation.yaml \
+  #     --variant "short: continuation.short_prompt_fraction=0.5" \
+  #     --variant "full: continuation.short_prompt_fraction=0" \
+  #     --variant "dense short: train.level_attention=false"
+  level_attention: true
+  batch_size: 16                    # the sequence is 768 positions (641 unconditional): 16 fits 12 GB
+  grad_clip: 1.0
+  precision: auto                   # BF16 autocast on CUDA (FP16 on GPUs without BF16), FP32 on MPS/CPU
+  compile: false                    # the paper used torch.compile; CUDA only, untested here
+  # GUESS 5: weight initialisation. upstream = as upstream's constructors leave the model (torch defaults
+  # plus what they set themselves); normal = N(0, 0.02) weights and zero biases, the scheme upstream
+  # defines as `_init_weights` but never calls. The evidence in the released generator is weak;
+  # `upstream` is what the released code builds (docs/guide.md, "What differs from the paper").
+  init: upstream
+  # The released unconditional Ruby generator: the update-15,000 checkpoint of configs/ruby/generator.yaml
+  # (kept by checkpoint.keep_milestones there). The run directory would pick its newest checkpoint instead.
+  init_from: runs/ruby/generator/checkpoints/step_00015000.pt
+  # GUESS 1: share of conditioning codes replaced by random codes of the same codebook, per level:
+  # a straight line from the coarsest conditioning level (start) to the finest (end). The paper only
+  # says "mean rate 0.50, linearly decreasing from coarse to fine"; 0.8 -> 0.2 has mean 0.5.
+  corruption:
+    start: 0.8
+    end: 0.2
+  loss_alpha: 0.0                   # GUESS 2: level weights w_k ~ l_k^(-alpha); the paper finds 0..1 equal
+  level0_unigram_windows: 65536     # training windows behind the first-level unigram (official: 65,536)
+  ema:                              # weight EMA, as the unconditional run; exported by default
+    enabled: true
+    decay: 0.999
+    warmup: true
+    device: cpu
+  lr:
+    peak: 3.0e-4
+    floor: 3.0e-5
+    warmup_steps: 500
+    shape: cosine                   # GUESS 3: shape after warmup (cosine | linear | constant); no evidence either way
+  optimizer:
+    betas: [0.9, 0.95]
+    weight_decay: 0.1
+    decay_1d: false                 # no decay on biases and norm gains; matrices and embeddings are decayed
+log:
+  every_steps: 50
+checkpoint:
+  every_steps: 1000
+  every_minutes: 30                 # also save when this much time has passed since the last save
+  keep: 2
+eval:
+  every_steps: 1000
+  max_windows: 2048
+  batch_size: 16

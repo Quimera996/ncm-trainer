@@ -1,0 +1,165 @@
+# Ruby
+
+Train NCM on your own Ruby code, sample from it and score it. Start with the [README](../README.md).
+
+Ours: [huggingface.co/Quimera996/ncm-ruby](https://huggingface.co/Quimera996/ncm-ruby) (coming soon). About
+2.3B tokens of Ruby code; the data is not released. Configs, code and tools are. Bring your own Ruby.
+
+## Data
+
+The configs in `configs/ruby/` read `data/ruby/`:
+
+| File | What |
+| --- | --- |
+| `bpe_vocab_8192.pickle` | BPE vocabulary, upstream's format: dict id -> bytes. 0 = `<\|endoftext\|>`, 1 = `<\|pad\|>`. |
+| `bpe_merges_8192.pickle` | BPE merges: list of (bytes, bytes) pairs, in merge order. |
+| `train_bpe_8192.bin`, `valid_bpe_8192.bin` | Flat uint16 token ids. Files back to back, each ending with id 0. |
+| `train_bpe_8192_offsets_pad.npy`, `valid_...` | Compressor windows. int64: start of every 128-token chunk of every file, then the stream length. |
+| `train_bpe_8192_offsets_full.npy`, `valid_...` | Generator windows. int64: start of every full 128-token window, then the stream length. |
+
+- BPE: easiest is ours, the `bpe_*.pickle` of the Hugging Face repo (8,192 tokens, trained on Ruby). Any BPE
+  in this format works. Other size: change `8192` in the file names and `vqvae.in_vocab_size`.
+- Tokens: encode every file with upstream's `tokenization/bpe_tokenizer.py` (in `vendor/ncm`), or anything
+  that gives the same ids. Append id 0 to each file.
+- Id 1 must never occur in the text. Leave out files that contain `<|endoftext|>` or `<|pad|>` as text.
+- Continuation reads no offsets file: it finds the files from their end tokens.
+
+Offsets of both layouts, from the token count of each file (its end token included), in stream order:
+
+```python
+import numpy as np
+
+def offsets(lengths, window=128):
+    pad, full, pos = [], [], 0
+    for n in lengths:
+        pad += range(pos, pos + n, window)        # chunks; the last one is short, padded in training
+        if n <= window:
+            full.append(pos)                      # short file: runs on into the next one
+        else:
+            full += range(pos, pos + n - window + 1, window)
+            if n % window:
+                full.append(pos + n - window)     # tail window, aligned to the file's end
+        pos += n
+    return np.array(pad + [pos], np.int64), np.array(full + [pos], np.int64)
+```
+
+Save the two arrays with `np.save` as `*_offsets_pad.npy` and `*_offsets_full.npy`, per split.
+
+## Train
+
+Three runs, one after the other.
+
+| Run | Config | Recipe | Ours |
+| --- | --- | --- | --- |
+| Compressor | `configs/ruby/compressor.yaml` | 30,000 x 4,096 windows (paper Table 5) | reconstruction 99.889 %, all validation windows |
+| Generator | `configs/ruby/generator.yaml` | cosine over 50,000 x 2,048 (paper Table 6), stopped at 15,000, weight EMA | valid cross-entropy 2.0200 (EMA) |
+| Continuation | `configs/ruby/generator_continuation.yaml` | 10,000 x 1,024 pairs, from the generator's `step_00015000.pt` (EMA) | coming soon |
+
+```sh
+# 1. compressor
+uv run ncm-train tokenizer --config configs/ruby/compressor.yaml --machine <gpu> train.lean_quantizer=true
+uv run ncm-train export --out artifacts/ruby-compressor --tokenizer-run runs/ruby/compressor
+
+# 2. generator: stop it (Ctrl-C) once step_00015000.pt is written, then export that checkpoint
+#    (checkpoint.keep_milestones: true keeps every 1,000th checkpoint, so it is not pruned)
+uv run ncm-train generator --config configs/ruby/generator.yaml --machine <gpu>
+uv run ncm-train export --out artifacts/ruby --tokenizer artifacts/ruby-compressor \
+  --generator-run runs/ruby/generator/checkpoints/step_00015000.pt
+
+# 3. continuation: starts from runs/ruby/generator/checkpoints/step_00015000.pt (its EMA weights)
+uv run ncm-train generator --config configs/ruby/generator_continuation.yaml --machine <gpu>
+uv run ncm-train export --out artifacts/ruby-continuation --tokenizer artifacts/ruby-compressor \
+  --generator-run runs/ruby/generator_continuation --no-data-samples
+```
+
+- Pick your GPU's file in `configs/machines/` for `--machine`, or leave it out. Runs resume with `--resume`.
+- Generator: do not set `train.max_steps=15000`. That squeezes the whole cosine into 15,000 updates.
+- Windows: the compressor sees every chunk of every file, the last one padded (pad is no target). The
+  generator sees full windows only; a file under 128 tokens runs on into the next one.
+- Continuation: half the pairs have a short prompt (a file's first 16-127 tokens), as MultiPL-E prompts
+  are. Details: [guide.md](guide.md#continuation).
+- Ours: generator on one rented RTX 5090, 291 windows/s. 15,000 updates x 2,048 windows = 30.7M windows, about
+  3.9B tokens: about 1.7 passes over our 18.0M training windows.
+- Continuation export: by default it holds `prompts.pickle` and `references.pickle`, 16 real windows of your
+  validation data (readable with the exported BPE), for upstream `generate.py`. The export warns when it writes
+  them. `--no-data-samples` leaves them out: use it before you publish an export of private data. Ours is made
+  with it. `ncm-train continue` does not need them.
+
+## Generate
+
+```sh
+uv run --with huggingface_hub hf download Quimera996/ncm-ruby --local-dir artifacts/ncm-ruby
+uv run ncm-train generate --checkpoint-dir artifacts/ncm-ruby --samples 4 --temperature 0.8 --top-p 0.9
+```
+
+- Recommended: temp 0.8, top-p 0.9. Lower temperature: lower Gen. PPL, but more repeats and doubled words.
+- 128-token windows, no prompt. Windows can start mid-file.
+- Continuation model: `uv run ncm-train continue --checkpoint-dir artifacts/ruby-continuation --prompt-file my.rb`.
+
+## Evaluate
+
+`ncm-train ruby-eval` scores samples next to real held-out windows. A 128-token window is a fragment:
+read every number next to the same number on real code.
+
+### Gen. PPL
+
+Any llama.cpp model works as judge, through `llama-perplexity`. Ours: Ternary Bonsai 2.5 27B, context 512.
+
+```sh
+# 1,000 samples and 1,000 real validation windows
+uv run ncm-train generate --checkpoint-dir artifacts/ruby --samples 1000 --batch-size 100 --seed 0 \
+  --temperature 0.8 --top-p 0.9 --format jsonl --out samples.jsonl
+uv run ncm-train ruby-eval reference --config configs/ruby/generator.yaml --reference-n 1000 --out reference.jsonl
+
+# one text file each (a blank line between texts); prints distinct 4-grams and doubled words
+uv run ncm-train ruby-eval texts samples.jsonl --out samples.txt
+uv run ncm-train ruby-eval texts reference.jsonl --out reference.txt
+
+# the judge: "Final estimate: PPL = ..." is the Gen. PPL
+llama-perplexity -m judge.gguf -f samples.txt -c 512 -b 512 -ngl 99 -fa on
+llama-perplexity -m judge.gguf -f reference.txt -c 512 -b 512 -ngl 99 -fa on
+```
+
+- `reference` draws windows as the generator trains on them, with `--seed` (0). It reads the BPE beside
+  the config's `tokenizer.path`, or `--vocab FILE`.
+- Doubled word: a sample with a word written twice, like "adminadmin".
+- Different judges give different numbers. Compare samples and real code on one judge.
+- Without llama.cpp: `uv run --with "transformers>=4.56" ncm-train ruby-eval judge-ppl samples.jsonl
+  --reference reference.jsonl` scores with a Hugging Face model (default Qwen/Qwen2.5-Coder-0.5B). Not
+  comparable with the llama.cpp numbers.
+
+### Syntax
+
+Needs Ruby 3.4 or later (Prism). Nothing is run, only parsed.
+
+```sh
+uv run ncm-train ruby-eval syntax samples.jsonl --reference reference.jsonl --out syntax.json
+```
+
+| Error class | What |
+| --- | --- |
+| tail | The text stops too early: a missing `end`, `)`, quote, or an error at the very end. |
+| head | The text starts too late: a closer with no opener, or an error on the first line. |
+| other | Everything else. |
+
+"Truncation-only": errors, all of them head or tail. Our real validation windows: 11 % parse clean, 81 %
+clean or truncation-only.
+
+### pass@k
+
+Continuation model only: MultiPL-E Ruby prompts in, completions out, then the tests run.
+
+```sh
+uv run --with huggingface_hub hf download nuprl/MultiPL-E --repo-type dataset \
+  --include "humaneval-rb/*" --local-dir data/multipl-e
+uv run --with pyarrow ncm-train ruby-eval prompts --dataset humaneval-rb --out humaneval-rb.jsonl
+uv run ncm-train continue --checkpoint-dir artifacts/ruby-continuation --prompts-jsonl humaneval-rb.jsonl \
+  --out completions.jsonl --samples 20 --batch-size 10 --seed 0
+uv run ncm-train ruby-eval passk --dataset humaneval-rb.jsonl --completions completions.jsonl --ks 1,10
+```
+
+- As MultiPL-E: completions cut at the stop tokens, `prompt + completion + tests` run with `ruby`, pass =
+  exit 0 within 5 s. pass@k: the unbiased estimator of Chen et al. (2021).
+- `passk` runs model-written code on your machine. Each program gets its own temp dir, process group and
+  limits. Not a sandbox: use a container or VM.
+- `mbpp-rb` works the same. Ours: coming soon.

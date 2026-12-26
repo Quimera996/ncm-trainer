@@ -84,6 +84,48 @@ cd ../.. && uv run ncm-train generate --checkpoint-dir artifacts/ours --samples 
 Pick your GPU's file in `configs/machines/` for `--machine`, or leave it out. Runs resume with
 `--resume`. Options, speed switches and hardware numbers are in [docs/guide.md](docs/guide.md).
 
+## Continuation
+
+A generator that reads one 128-token window (the prompt) and writes the next one. Off by default
+(`continuation.enabled`); with it off, training and export are what they were. Not trained on a GPU yet.
+
+```sh
+# from the unconditional run (its EMA weights), EMA on; batch 16 (the machine file says 32)
+uv run ncm-train generator --config configs/tinystories/generator_continuation.yaml --machine rtx4070-wsl \
+  train.batch_size=16 train.level_attention=true
+uv run ncm-train export --out artifacts/continuation --generator-run runs/tinystories/generator_continuation
+uv run ncm-train continue --checkpoint-dir artifacts/continuation --prompt-file story.txt --samples 3
+# many prompts (JSONL with name and prompt, e.g. MultiPL-E) -> JSONL {name, completions} + completions.jsonl.meta.json
+uv run ncm-train continue --checkpoint-dir artifacts/continuation --prompts-jsonl prompts.jsonl \
+  --out completions.jsonl --samples 20 --batch-size 10 --seed 0
+```
+
+Details: [docs/guide.md](docs/guide.md#continuation).
+
+## Ruby
+
+Second model: NCM on Ruby code. Our BPE, our compressor, our generator, about 100M params.
+Weights: [huggingface.co/Quimera996/ncm-ruby](https://huggingface.co/Quimera996/ncm-ruby) (coming soon).
+Data: about 2.3B tokens of Ruby code; the data is not released.
+
+Gen. PPL (lower is better). Judge: Ternary Bonsai 2.5 27B, llama.cpp `llama-perplexity`, context 512.
+1,000 samples vs 1,000 held-out real Ruby windows, 128 tokens each.
+
+| Samples | Generator updates | Sampling | Gen. PPL | Distinct 4-grams | Doubled word |
+| --- | --- | --- | --- | --- | --- |
+| Real Ruby, held out | - | - | 7.12 +- 0.09 | 0.939 | 1 |
+| Ours | 10,000 | temp 1.0, top-p off | 53.1 +- 0.8 | - | - |
+| Ours | 15,000 | temp 1.0, top-p off | 48.9 +- 0.8 | 0.982 | 115 |
+| Ours | 15,000 | temp 0.9, top-p 0.9 | 27.6 +- 0.4 | 0.967 | 127 |
+| **Ours** (recommended) | 15,000 | temp 0.8, top-p 0.9 | **19.8 +- 0.3** | 0.952 | 154 |
+| Ours | 15,000 | temp 0.7, top-p 0.9 | 15.1 +- 0.2 | 0.926 | 183 |
+
+- Doubled word: samples out of 1,000 with a word written twice, like "adminadmin".
+- Lower temperature: lower Gen. PPL, but more repeats. 0.8 is the trade-off.
+- Not comparable with the TinyStories numbers: other data, other judge.
+
+Train on your own Ruby code, sample, score (syntax, Gen. PPL, pass@k): [docs/ruby.md](docs/ruby.md).
+
 ## Tests
 
 ```sh
