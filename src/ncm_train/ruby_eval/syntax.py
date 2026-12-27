@@ -34,7 +34,8 @@ from ncm_train.ruby_eval.samples import length_info
 SCRIPT = Path(__file__).with_name("prism_batch.rb")
 
 # message of Prism's error for a token it skips: "unexpected 'end', ignoring it", "unexpected '}', ..."
-_HEAD_TOKEN = re.compile(r"^unexpected '(end|\}|\)|\]|else|elsif|when|in|rescue|ensure|then|do)'")
+HEAD_TOKEN = re.compile(r"^unexpected '(end|\}|\)|\]|else|elsif|when|in|rescue|ensure|then|do)'")
+_HEAD_TOKEN = HEAD_TOKEN  # the old name
 _TAIL_KIND = re.compile(r"_term(_|$)|_eof$")
 _TAIL_MESSAGE = re.compile(r"end-of-input|end of file|\bEOF\b")
 
@@ -128,7 +129,7 @@ def classify_error(error: list, text: str) -> str:
         return "tail"
     if end >= len(text.rstrip().encode("utf-8")):
         return "tail"
-    if kind == "unexpected_token_ignore" and _HEAD_TOKEN.match(message):
+    if kind == "unexpected_token_ignore" and HEAD_TOKEN.match(message):
         return "head"
     if start < first_line_end(text):
         return "head"
