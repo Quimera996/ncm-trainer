@@ -16,7 +16,6 @@ Every GPU hour and dollar we spend. Start with the [README](../README.md).
 
 - vast.ai bills per machine and day. The M2 split by run is matched by date, so it is approximate.
 - Interrupted machines are cheaper per hour, but we lost about $6 of runs to them. Now we train on-demand.
-- Our RTX 5090 on vast.ai cost $0.377/h on-demand.
 - Gen. PPL judges differ: M1 uses GPT-2 large (upstream `evaluate.py`), M2 uses Ternary Bonsai 2.5 27B.
   Do not compare M1 and M2 numbers. Real Ruby scores 7.12 +- 0.09 on the M2 judge.
 

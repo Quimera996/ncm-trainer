@@ -146,20 +146,19 @@ MultiPL-E Ruby, 20 samples per problem:
 
 Train on your own Ruby code, sample, score (syntax, Gen. PPL, pass@k): [docs/ruby.md](docs/ruby.md).
 
-## Support
+## Roadmap
 
-We pay for GPU rental out of pocket. Every hour and every dollar is in [docs/costs.md](docs/costs.md).
+Estimated compute cost per milestone. Details: [docs/costs.md](docs/costs.md).
 
 | Milestone | Model | Data | GPU time | Cost |
 | --- | --- | --- | --- | --- |
-| M1, done | TinyStories, [ncm-tinystories](https://huggingface.co/Quimera996/ncm-tinystories) | TinyStories | ~99 h on our RTX 4070 | about $5 (power) |
-| M2, done | Ruby, about 90M params | about 2.3B tokens of Ruby code; the data is not released | one RTX 5090 | about $32 |
-| **M3a** | 300M params | 6B public tokens | ~120 h on one RTX 5090 | **about $60** |
-| **M3** | 0.5-1B params (0.7B planned) | about 20B public tokens | about 1,060 h on one RTX 5090 | **about $530** (about $750 on one H100) |
+| M3a | 300M params | 6B public tokens | ~120 h on one RTX 5090 | about $60 |
+| M3 | 0.7B params (0.5-1B), Rails first | about 20B public tokens | about 1,060 h on one RTX 5090 | about $530 (about $750 on one H100) |
 | M4 | 2-3B params | about 50B tokens | - | about $4,000-5,000 |
 
-How to help: [GitHub Sponsors](https://github.com/sponsors/Quimera996) (0 % fee on personal sponsorships).
-Giving GPU time comes with M3.
+## Support
+
+[GitHub Sponsors](https://github.com/sponsors/Quimera996). Giving GPU time comes with M3.
 
 ## Tests
 
