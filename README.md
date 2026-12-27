@@ -146,9 +146,9 @@ MultiPL-E Ruby, 20 samples per problem:
 
 Train on your own Ruby code, sample, score (syntax, Gen. PPL, pass@k): [docs/ruby.md](docs/ruby.md).
 
-## Support
+## Roadmap
 
-Next steps and what they cost. Details: [docs/costs.md](docs/costs.md).
+Estimated compute cost per milestone. Details: [docs/costs.md](docs/costs.md).
 
 | Milestone | Model | Data | GPU time | Cost |
 | --- | --- | --- | --- | --- |
@@ -156,7 +156,9 @@ Next steps and what they cost. Details: [docs/costs.md](docs/costs.md).
 | M3 | 0.7B params (0.5-1B), Rails first | about 20B public tokens | about 1,060 h on one RTX 5090 | about $530 (about $750 on one H100) |
 | M4 | 2-3B params | about 50B tokens | - | about $4,000-5,000 |
 
-How to help: [GitHub Sponsors](https://github.com/sponsors/Quimera996). Giving GPU time comes with M3.
+## Support
+
+[GitHub Sponsors](https://github.com/sponsors/Quimera996). Giving GPU time comes with M3.
 
 ## Tests
 
