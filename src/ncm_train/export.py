@@ -375,6 +375,11 @@ def short_prompt_record(config: dict) -> dict | None:
     before)."""
     continuation = config.get("continuation") or {}
     fraction = float(continuation.get("short_prompt_fraction") or 0.0)
+    if continuation.get("enabled") and (config.get("data") or {}).get("pairs_dir"):
+        # pairs from files (data.pairs_dir): every prompt has the data's own length, padded and masked; `continue`
+        # notes prompts under continuation.min_prompt_tokens (the shortest the continuation model it starts from saw)
+        return {"fraction": 1.0, "min_prompt_tokens": int(continuation.get("min_prompt_tokens") or 1),
+                "line_end": 0.0, "pairs_files": True}
     if not continuation.get("enabled") or fraction <= 0:
         return None
     return {"fraction": fraction, "min_prompt_tokens": int(continuation["min_prompt_tokens"]),

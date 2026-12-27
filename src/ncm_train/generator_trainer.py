@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import threading
 from pathlib import Path
 
 import torch
@@ -19,7 +22,9 @@ from ncm_train.data import (
     WindowPairs,
     generator_windows,
     short_prompt_summary,
+    split_data_file,
     tokenizer_vocab,
+    uses_pairs_files,
 )
 from ncm_train.evaluation import continuation_metrics, generator_metrics
 from ncm_train.export import ema_text
@@ -118,12 +123,29 @@ class GeneratorTrainer(Trainer):
         # with continuation: pairs of a prompt window and the window after it (the successor is what is learnt); with
         # continuation.short_prompt_fraction also short pairs (a file's first tokens as the prompt, padded and masked)
         self.short_prompts = self.continuation and float(config.continuation.short_prompt_fraction) > 0
-        self.prefix_pad_token_id = int(config.model.prefix_pad_token_id) if self.short_prompts else None
+        # with data.pairs_dir: pairs from files (ncm_train/pairs.py), every prompt padded and masked; the pairs of an
+        # update are drawn at once (`PromptPairs.update_indices`), so they do not depend on the micro-batch
+        self.pairs_files = self.continuation and uses_pairs_files(config)
+        self.draws_per_update = self.pairs_files
+        self._draws, self._draws_lock = {}, threading.Lock()  # `_update_draws`
+        self.best_record: dict | None = None  # the best checkpoint's record (`checkpoint.keep_best_kinds`)
+        self._checkpoint_best: dict | None = None  # the record a resumed checkpoint holds
+        self._best_loaded = False
+        self.mask_prompts = self.short_prompts or self.pairs_files
+        self.prefix_pad_token_id = int(config.model.prefix_pad_token_id) if self.mask_prompts else None
         vocab = None
         if self.short_prompts and float(config.continuation.short_prompt_line_end) > 0:
             vocab = tokenizer_vocab(config.tokenizer.path)  # read once for both splits
-        self.train_windows = generator_windows(config, "train", window_length, vocab=vocab)
-        self.valid_windows = generator_windows(config, "valid", window_length, vocab=vocab)
+        pairs_options, train_options = {}, {}
+        if self.pairs_files:
+            pairs_options = {"vocab_size": int(self.tokenizer_config["vqvae"]["in_vocab_size"])}
+            train_options = {"update_batch": int(config.train.global_batch_size)}
+        self.train_windows = generator_windows(config, "train", window_length, vocab=vocab, **pairs_options,
+                                               **train_options)
+        self.valid_windows = generator_windows(config, "valid", window_length, vocab=vocab, **pairs_options)
+        if self.pairs_files and self.processes.is_main:
+            for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
+                print(f"[generator] {split} pairs from {pairs.path}: {pairs.summary()}", flush=True)
         for split, pairs in (("train", self.train_windows), ("valid", self.valid_windows)):
             if self.short_prompts and pairs.short_count == 0:  # else sampling and evaluating them fail later
                 raise ValueError(
@@ -169,7 +191,7 @@ class GeneratorTrainer(Trainer):
             splits.insert(0, ("train", self.train_windows, True))
         for split, windows, required in splits:
             found[split] = open_codes(codes_dir, split, self.vqvae, self.tokenizer_fingerprint, windows,
-                                      self.config.data[f"{split}_bin"], required=required)
+                                      split_data_file(self.config, split), required=required)
         parts = [] if found["train"] is None else [f"{len(found['train']):,} training windows"]
         parts.append(f"{len(found['valid']):,} validation windows" if found["valid"] is not None
                      else "no validation codes there, evaluation encodes its windows")
@@ -177,6 +199,10 @@ class GeneratorTrainer(Trainer):
         return found["train"], found["valid"]
 
     def on_fresh_start(self) -> None:
+        best_dir = self.run_dir / self.BEST_DIR
+        if best_dir.exists() and self.processes.is_main:  # an earlier run's best is no bar for this one
+            aside = self._move_aside(best_dir)
+            print(f"[generator] fresh start: the earlier {best_dir} was moved to {aside}", flush=True)
         if self.config.train.init_from:
             model_config = OmegaConf.to_container(self.config.model, resolve=True)
             self.init_record = init_from_checkpoint(
@@ -242,6 +268,8 @@ class GeneratorTrainer(Trainer):
         }
         if self.weight_ema is not None:
             state[EMA_STATE_KEY] = self.weight_ema.state_dict()
+        if self.best_record is not None:  # `checkpoint.keep_best_kinds`: the bar travels with the checkpoint
+            state["best_checkpoint"] = dict(self.best_record)
         return state
 
     def load_extra_state(self, state: dict) -> None:
@@ -255,6 +283,7 @@ class GeneratorTrainer(Trainer):
             )
         self.unigram = state["level0_unigram"]
         self.init_record = state.get("init_from")
+        self._checkpoint_best = state.get("best_checkpoint")
         self._load_weight_ema(state.get(EMA_STATE_KEY))
 
     def _load_weight_ema(self, saved: dict | None) -> None:
@@ -297,6 +326,38 @@ class GeneratorTrainer(Trainer):
         return GeneratorForward(self.model, self.device, attention=self.attention,
                                 return_hidden=self.loss_from_hidden, conditional=self.continuation)
 
+    def _update_rows(self, micro: int, batch_size: int) -> tuple[int, int]:
+        """With `data.pairs_dir`: where this process's rows of micro-batch `micro` lie among the pairs of the whole
+        update (first row, the update's pairs): micro-batch m is rows m x b x N .. of the update's draw (b =
+        `batch_size`, N processes), this process's part the r-th b of them."""
+        per_micro = batch_size * self.processes.world_size
+        return micro * per_micro + self.processes.rank * batch_size, int(self.config.train.global_batch_size)
+
+    def train_indices(self, step: int, micro: int, batch_size: int):
+        """As the base trainer's; with `data.pairs_dir` this process's rows of the update's pairs (`_update_rows`),
+        so the pairs of an update are the same whatever the micro-batch and the number of processes."""
+        if not self.pairs_files:
+            return super().train_indices(step, micro, batch_size)
+        first, _ = self._update_rows(micro, batch_size)
+        return self._update_draws(step)[0][first : first + batch_size]
+
+    def _update_draws(self, step: int) -> tuple:
+        """With `data.pairs_dir`: the pairs of update `step` and the corruption draws of all its rows (None without
+        corruption), from (seed, update) alone; made once per update and kept for its micro-batches (the last two
+        updates: the prefetch thread may be one micro-batch ahead, across an update's end)."""
+        with self._draws_lock:
+            if step not in self._draws:
+                seed, total = int(self.config.seed), int(self.config.train.global_batch_size)
+                indices = self.train_windows.update_indices(seed, step)
+                replacements = None
+                if any(rate > 0.0 for rate in self.rates):
+                    noise = cpu_generator(seed, STREAM_CORRUPTION, step)
+                    replacements = corruption_replacements(self.lengths, self.sizes, self.rates, noise, total)
+                self._draws[step] = (indices, replacements)
+                for old in sorted(self._draws)[:-2]:
+                    del self._draws[old]
+            return self._draws[step]
+
     def host_batch(self, step: int, micro: int, batch_size: int) -> tuple[torch.Tensor | None, ...]:
         """Micro-batch `micro` of update `step` in host memory: its token windows (or with a codes cache the cached
         codes of the same windows) and its corruption draws (`corruption_replacements`, None without corruption).
@@ -304,7 +365,8 @@ class GeneratorTrainer(Trainer):
         corruption draws).
         Depends on nothing but its arguments: the windows are sampled statelessly and the corruption draws come
         from a generator of their own, seeded from (seed, update, micro-batch), so it may run ahead
-        (`train.prefetch_batches`) and draws the same numbers as on time."""
+        (`train.prefetch_batches`) and draws the same numbers as on time. With `data.pairs_dir` the pairs and the
+        corruption are drawn for the whole update from (seed, update) and this micro-batch's rows taken."""
         prompts = None
         if self.continuation:
             # the pairs of the same indices `TokenWindows.sample` would draw: prompts, and successors or their codes
@@ -317,7 +379,11 @@ class GeneratorTrainer(Trainer):
         else:
             data = torch.from_numpy(self.train_codes.get(self.train_indices(step, micro, batch_size)))
         replacements = None
-        if any(rate > 0.0 for rate in self.rates):
+        if any(rate > 0.0 for rate in self.rates) and self.pairs_files:
+            # drawn for the whole update and these rows taken, as the pairs are (`train_indices`)
+            first, _ = self._update_rows(micro, batch_size)
+            replacements = self._update_draws(step)[1][first : first + batch_size].clone()
+        elif any(rate > 0.0 for rate in self.rates):
             noise = cpu_generator(int(self.config.seed), STREAM_CORRUPTION, step, micro)
             # several processes: this process's rows of the corruption of the whole micro-batch
             rows = None
@@ -339,7 +405,7 @@ class GeneratorTrainer(Trainer):
         inputs, targets = make(self.vqvae, self.model, data, self.eos_token_id, self.rates, None, None, replacements,
                                prompts=prompts)
         with self.precision.autocast():
-            if self.short_prompts:
+            if self.mask_prompts:
                 # every batch of a run with short prompts carries the mask (all False for full prompts): one graph
                 output = self.forward_model(inputs, prefix_pad_mask=prompts == self.prefix_pad_token_id)
             else:
@@ -370,9 +436,107 @@ class GeneratorTrainer(Trainer):
             batch_size, max_windows = int(self.config.eval.batch_size), int(self.config.eval.max_windows)
             return continuation_metrics(self.vqvae, self.model, self.valid_windows, self.eos_token_id,
                                         self.precision, batch_size, max_windows, codes=self.valid_codes,
-                                        short_windows=max_windows if self.short_prompts else None)
+                                        short_windows=max_windows if self.short_prompts else None,
+                                        prompt_pad_token_id=self.prefix_pad_token_id if self.pairs_files else None)
         return generator_metrics(self.vqvae, self.model, self._validation_batches(), self.eos_token_id,
                                  self.precision, encoded=self.valid_codes is not None)
+
+    BEST_DIR = "best"
+
+    def best_score(self, metrics: dict) -> float | None:
+        """The score `checkpoint.keep_best_kinds` keeps the best checkpoint by: the validation cross-entropy of those
+        kinds (their pairs' mean: weighted by each kind's evaluation pairs), of the weight EMA when the run has one,
+        else of the trained weights. None without the setting or without such pairs."""
+        kinds = OmegaConf.select(self.config, "checkpoint.keep_best_kinds")
+        if not kinds:
+            return None
+        by_kind = metrics.get("valid_cross_entropy_by_kind_ema") or metrics.get("valid_cross_entropy_by_kind") or {}
+        counts = metrics.get("valid_windows_by_kind") or {}
+        present = [kind for kind in kinds if kind in by_kind and counts.get(kind)]
+        if not present:
+            return None
+        total = sum(counts[kind] for kind in present)
+        return sum(by_kind[kind] * counts[kind] for kind in present) / total
+
+    def best_settings(self) -> dict:
+        """What a best-checkpoint record's score depends on besides the weights: the kinds, which weights are scored
+        (`ema` with a weight EMA, else `raw`), the evaluation set (`eval.max_windows`) and the validation npz. A record
+        made under other settings is no bar for this run."""
+        valid = getattr(self.valid_windows, "sha256", None)
+        return {"kinds": list(OmegaConf.select(self.config, "checkpoint.keep_best_kinds") or []),
+                "weights": "ema" if self.ema_enabled else "raw",
+                "max_windows": int(self.config.eval.max_windows), "valid_sha256": valid}
+
+    def _best_bar(self) -> dict | None:
+        """The best record to beat, read once per session: `best/best.json` when its settings are this run's (else
+        that directory is moved aside to best.N); without it, the record the resumed checkpoint holds (a run moved to
+        another machine without its best/ directory: the bar survives, the file best.pt does not; a warning says so)."""
+        if self._best_loaded:
+            return self.best_record
+        self._best_loaded = True
+        settings, best_dir = self.best_settings(), self.run_dir / self.BEST_DIR
+        record_path = best_dir / "best.json"
+        if record_path.is_file():
+            try:
+                found = json.loads(record_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                found = None
+            if isinstance(found, dict) and all(found.get(key) == value for key, value in settings.items()):
+                self.best_record = found
+                return found
+            aside = self._move_aside(best_dir)
+            print(f"[generator] warning: {record_path} was made under other settings than this run's "
+                  f"({settings}); moved to {aside}, the best checkpoint starts again", flush=True)
+            return None
+        saved = self._checkpoint_best
+        if saved is not None and all(saved.get(key) == value for key, value in settings.items()):
+            self.best_record = saved
+            print(f"[generator] warning: no {best_dir} here; the best score so far ({saved['score']:.4f}, update "
+                  f"{saved['step']}) comes from the checkpoint, but its file best.pt is not here: copy best/ from the "
+                  f"machine the run came from", flush=True)
+            return saved
+        return None
+
+    def _move_aside(self, directory: Path) -> Path:
+        number = 1
+        while (aside := directory.with_name(f"{directory.name}.{number}")).exists():
+            number += 1
+        os.replace(directory, aside)
+        return aside
+
+    def evaluate_and_log(self, log=None) -> dict:
+        """As the base trainer's; while training with `checkpoint.keep_best_kinds`, the checkpoint of an evaluation
+        whose `best_score` is the lowest so far is copied to <run_dir>/best/best.pt, its record ({step, score} and
+        `best_settings`) written to best/best.json (atomically) and kept in the next checkpoints, and a `best` record
+        is logged. On a tie the earlier one stays."""
+        metrics = super().evaluate_and_log(log)
+        score = self.best_score(metrics)
+        if score is None or self.evaluate_only or log is not None or not self.processes.is_main:
+            return metrics
+        previous = self._best_bar()
+        if previous is not None and previous["score"] <= score:
+            return metrics
+        best_dir = self.run_dir / self.BEST_DIR
+        best_dir.mkdir(parents=True, exist_ok=True)
+        from ncm_train.checkpoint import checkpoint_path
+
+        source, target = checkpoint_path(self.checkpoint_dir, self.step), best_dir / "best.pt"
+        if source.is_file():
+            temporary = target.with_name(target.name + ".tmp")
+            shutil.copyfile(source, temporary)
+            os.replace(temporary, target)
+        else:  # an evaluation without a checkpoint at its update: write one
+            self._write_checkpoint(target)
+        record = {"step": self.step, "score": score, **self.best_settings(), "file": target.name}
+        record_path = best_dir / "best.json"
+        temporary = record_path.with_name(record_path.name + ".tmp")
+        temporary.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, record_path)
+        self.best_record = record
+        self.log.write({"event": "best", **record})
+        print(f"[generator] best checkpoint so far: update {self.step}, validation cross-entropy of "
+              f"{' + '.join(record['kinds'])} {score:.4f} ({record['weights']} weights) -> {target}", flush=True)
+        return metrics
 
     def evaluate(self) -> dict:
         """Validation cross-entropy of the weights being trained; with a weight EMA also of the averaged
@@ -399,6 +563,8 @@ class GeneratorTrainer(Trainer):
             if self.continuation:
                 result["valid_cross_entropy_after_first_ema"] = averaged["cross_entropy_after_first"]
                 result["valid_mismatched_cross_entropy_ema"] = averaged["mismatched_cross_entropy"]
+            if "cross_entropy_by_kind" in averaged:
+                result["valid_cross_entropy_by_kind_ema"] = averaged["cross_entropy_by_kind"]
             if self.short_prompts:
                 result["valid_short_cross_entropy_ema"] = averaged["short_cross_entropy"]
                 result["valid_short_cross_entropy_by_prompt_length_ema"] = \

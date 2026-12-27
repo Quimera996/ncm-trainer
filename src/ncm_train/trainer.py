@@ -199,6 +199,10 @@ class Trainer:
     # whether the next micro-batch may be prepared ahead from `host_batch` (`train.prefetch_batches`): `host_batch`
     # depends on nothing but its arguments; a stage that overrides `train_batch` leaves this False
     prefetches_windows: bool = False
+    # whether the windows (and corruption draws) of an update are drawn for the whole update and cut into
+    # micro-batches, so they do not change with train.batch_size (the generator with data.pairs_dir); else they are
+    # drawn per micro-batch
+    draws_per_update: bool = False
     # whether `forward_model` returns the input of the heads rather than the logits (the generator's chunked loss);
     # set when the training module is made, False inside `eager_reference`
     loss_from_hidden: bool = False
@@ -494,7 +498,11 @@ class Trainer:
         old_batch = (checkpoint["config"].get("train") or {}).get("batch_size")
         old_processes = int(checkpoint.get("world_size", 1))
         batch, processes = int(self.config.train.batch_size), self.processes.world_size
-        if old_batch is not None and old_batch * old_processes != batch * processes:
+        if old_batch is not None and old_batch * old_processes != batch * processes and self.draws_per_update:
+            print(f"[resume] train.batch_size {old_batch} x {old_processes} process(es) -> {batch} x {processes}: the "
+                  f"global batch, the schedule and the windows of every update stay the same (drawn per update and "
+                  f"split into micro-batches); dropout masks differ, so the run is not bit-identical", flush=True)
+        elif old_batch is not None and old_batch * old_processes != batch * processes:
             # the micro-batch is train.batch_size x processes windows (ncm_train/distributed.py)
             change = (f"train.batch_size {old_batch} -> {batch}" if old_processes == processes == 1 else
                       f"micro-batch of {old_batch * old_processes} windows (train.batch_size {old_batch} x "

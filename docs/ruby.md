@@ -163,3 +163,107 @@ uv run ncm-train ruby-eval passk --dataset humaneval-rb.jsonl --completions comp
 - `passk` runs model-written code on your machine. Each program gets its own temp dir, process group and
   limits. Not a sandbox: use a container or VM.
 - `mbpp-rb` works the same. Ours, both benchmarks: [README](../README.md#ruby).
+
+## M2.1: fine-tune on chosen pairs
+
+The continuation model, fine-tuned on prompt -> target pairs you give it: function completion, repair of a
+broken function, plain continuation. Config: `configs/ruby/generator_m21.yaml`.
+
+### Pairs
+
+`data.pairs_dir` holds `pairs_train.npz`, `pairs_validation.npz` (`numpy.savez`, uncompressed) and `manifest.json`.
+
+| Array | What |
+| --- | --- |
+| `prompt_tokens`, `target_tokens` | uint16, all prompts (targets) back to back. |
+| `prompt_offsets`, `target_offsets` | int64, n + 1: where each one starts, then the length. |
+| `kind` | uint8: 0 function, 1 repair, 2 plain continuation. |
+| `weight` | float32: sampling weight, >= 0. |
+| `target_complete` | uint8, optional: 0 when the text goes on after the target (no end token). Default 1. |
+
+- Prompt: 1-128 tokens. Padded at the end with `<|pad|>` and masked, as a short prompt and as `continue` pads one.
+- Target: 0-127 tokens. Then `<|endoftext|>`, then `<|pad|>` to 128 tokens. With `target_complete` 0 (text goes
+  on): exactly 128 tokens, no end token, no pad. Anything else is refused.
+- Function: prompt = comment lines + `def` line, no final line break; target = `"\n"` + body + `"\nend"`.
+- Repair: prompt = `# error: <message> (line N)`, the broken method at column 0, `# fixed:`, no final line
+  break; N counts from the `def` line (= 1). Target = `"\n"` + the whole method.
+- Ids 0 and 1 never inside a prompt or a target. Longer prompts or targets are refused, not cut.
+- `manifest.json` records the SHA-256 of each npz (e.g. `{"files": {"pairs_train.npz": {"sha256": ...}}}`).
+  Checked at every start.
+- Pairs are drawn with replacement, in proportion to `weight`. The pairs of an update come from (seed, update)
+  only, drawn for the whole update and cut into micro-batches. Same pairs at any `train.batch_size`.
+- Evaluation: `eval.max_windows` validation pairs spread over the file, `valid_cross_entropy_by_kind` too.
+- Best checkpoint: `checkpoint.keep_best_kinds: [function, repair]`. Each evaluation that lowers their validation
+  cross-entropy (EMA weights) copies its checkpoint to `best/best.pt`, score in `best/best.json`.
+
+Padding, checked in upstream's code: the compressor has no padding mask, `<|pad|>` is an ordinary token to it.
+It was trained on every 128-token chunk of every file, the last one padded: tokens, `<|endoftext|>`, `<|pad|>`.
+A target gets exactly that layout. The generator reads its first level from the last real prompt position, so
+prompts must be padded at the end, not the start.
+
+### Train
+
+```sh
+# 1. codes of the targets, once (CUDA, MPS or CPU); tied to the compressor, each npz's SHA-256 and the fitting rule
+uv run ncm-train encode-codes --config configs/ruby/generator_m21.yaml
+
+# 2. on the rented RTX 5090, before the run: memory, speed, and compiled gradients against eager
+uv run ncm-train benchmark --config configs/ruby/generator_m21.yaml --check-grads \
+  --variant "b64: train.batch_size=64" --variant "b64 compile: train.batch_size=64 train.compile=true" \
+  --variant "b32: train.batch_size=32" --variant "b32 compile: train.batch_size=32 train.compile=true"
+
+# 3. rented RTX 5090: start (the largest batch that fit; add train.compile=true only if its row says grads ok
+#    and it is faster)
+uv run ncm-train generator --config configs/ruby/generator_m21.yaml train.batch_size=64
+
+# 4. before you destroy the rental, copy to the same paths on the 4070:
+#    runs/ruby/generator_m21/ (checkpoints/, best/, metrics.jsonl), data/ruby-m21/ (npz, manifest, codes/),
+#    artifacts/ruby-compressor/. best/ holds the best checkpoint so far: the run cannot make it again
+uv run ncm-train generator --config configs/ruby/generator_m21.yaml --resume train.batch_size=16
+
+# 4. export
+uv run ncm-train export --out artifacts/ruby-m21 --tokenizer artifacts/ruby-compressor \
+  --generator-run runs/ruby/generator_m21 --no-data-samples
+```
+
+- Starts from `artifacts/ruby-continuation` (its EMA). Other source: `train.init_from=...`. Read at a fresh
+  start only: the 4070 does not need it.
+- 5,000 updates x 1,024 pairs, lr 1e-4 -> 1e-5 cosine, 100 warm-up, weight EMA 0.999, checkpoint every 250.
+- Micro-batch: 16 on 12 GB (accumulation 64), 64 on the 5090 (accumulation 16, ~23 GB estimated; 32 if it runs out
+  of memory). Estimates, not measured: 768 positions, prompt mask on.
+- Moving between GPUs: the checkpoint holds nothing machine-specific (weights, AdamW state, EMA on CPU, the
+  config, the best score so far). Global batch, schedule and pairs stay; dropout masks differ. Without best/ the
+  resumed run keeps the bar from the checkpoint and warns, but that best.pt is gone. `train.compile`: only after
+  the benchmark above says grads ok, and never on native Windows.
+- Estimate (not measured): ~110 pairs/s on the 5090 (our M2 continuation run: 10,000 x 1,024 in ~25 h), ~13 h;
+  60-78 pairs/s on the 4070, 18-24 h (every prompt carries the padding mask, so no flash kernel).
+- Overfits? Stop it and export `--generator-run runs/ruby/generator_m21/best/best.pt`.
+- The export loads in `continue`, `continue-eval` (with this config: the validation pairs) and `repair-loop`.
+
+### Repair loop
+
+```sh
+uv run ncm-train ruby-eval repair-loop --checkpoint-dir artifacts/ruby-m21 --dataset humaneval-rb.jsonl \
+  --out completions.jsonl --samples 20 --batch-size 10 --seed 0 --temperature 0.2 --max-repairs 3
+uv run ncm-train ruby-eval passk --dataset humaneval-rb.jsonl --completions completions.jsonl --ks 1,10
+```
+
+- Prompts over 128 tokens (`--fit-prompt`, default `comments`): whole comment lines dropped from the top,
+  keeping the `def` line and one comment line, as the pairs were made; still too long, the last 128 tokens.
+  `continue --prompts-jsonl` keeps its old rule (`tokens`) unless given `--fit-prompt comments`. Compare runs made
+  with the same rule: it changes the long prompts' completions.
+- The meta file records the Ruby and Prism versions. `--pairs-manifest data/ruby-m21/manifest.json` warns when the
+  pairs were made with others (when the manifest records them).
+
+- Per sample: complete the prompt (one window, as `continue`), cut at the stop tokens, parse `prompt + cut`
+  with Prism. Nothing is run: not the tests, not the examples in the prompt.
+- On an error: the repair prompt of the training pairs. Broken code = the `def` line + the completion, column 0,
+  no blank lines; Prism's first error in it (by position), N from the `def` line. Over 128 tokens (training never
+  had those): lines between the `def` and the error line dropped, N counts the lines shown. The model writes the
+  whole method; its body goes after the problem's own prompt.
+- Up to `--max-repairs` repairs (at most 1 + max-repairs windows per sample). Kept: the step with the fewest
+  errors, the later one on a tie.
+- The first completions are `continue`'s with the same seed and batch size.
+- Writes `completions.jsonl` (for `passk`), `completions.jsonl.trace.jsonl` (every step: input text and token
+  count, raw output, cut text, Prism errors with message, line, column, type, class, decision) and
+  `completions.jsonl.meta.json` (windows per problem; plain `continue --samples S` uses S).

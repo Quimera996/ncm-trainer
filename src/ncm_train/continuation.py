@@ -22,6 +22,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -274,9 +275,41 @@ def heal_completion(text: str, suffix: str) -> tuple[str, bool]:
     return text, not text
 
 
+FIT_RULES = ("tokens", "comments")
+_DEF_LINE = re.compile(r"^\s*def\s")
+
+
+def fit_prompt(text: str, encode, length: int, rule: str = "tokens") -> tuple[list[int], dict]:
+    """The token ids of a prompt `text` (its trailing whitespace already held back) for a window of `length` tokens,
+    and how it was fitted. `rule`:
+
+    tokens    the text's ids; a longer prompt is cut to its last `length` tokens by `prompt_window` (as before)
+    comments  while it is over `length` tokens, whole comment lines are dropped from the top, keeping the `def` line
+              (the last line starting with `def`) and at least one line above it, as the M2.1 data builder fits a
+              function prompt (`m21.pairs.fit_function`); still too long, the token cut as `tokens`
+
+    The record: {"rule": "whole" (it fits), "comments" (lines dropped) or "last tokens" (cut by tokens),
+    "prompt_tokens": the text's own count, "dropped_lines": lines dropped from the top}. Results of the two rules
+    differ for long prompts only; compare runs made with the same rule."""
+    if rule not in FIT_RULES:
+        raise ValueError(f"the prompt fit rule must be one of {', '.join(FIT_RULES)}, got {rule!r}")
+    ids = list(encode(text))
+    record = {"rule": "whole", "prompt_tokens": len(ids), "dropped_lines": 0}
+    if len(ids) <= length:
+        return ids, record
+    if rule == "comments":
+        lines = text.split("\n")
+        definition = next((i for i in range(len(lines) - 1, -1, -1) if _DEF_LINE.match(lines[i])), len(lines) - 1)
+        for drop in range(1, definition):  # at least one line above the def line stays
+            fitted = list(encode("\n".join(lines[drop:])))
+            if len(fitted) <= length:
+                return fitted, {**record, "rule": "comments", "dropped_lines": drop}
+    return ids, {**record, "rule": "last tokens"}
+
+
 def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1, seed: int = 7,
                    temperature: float | None = None, top_k: int | None = None, top_p: float | None = None,
-                   batch_size: int | None = None) -> Iterator[dict]:
+                   batch_size: int | None = None, fit: str = "tokens") -> Iterator[dict]:
     """Continue every prompt of `prompts` (`read_prompts`): yields one record per prompt, in order,
 
         {"name", "completions": [decoded text of each sample's windows, without the prompt],
@@ -292,27 +325,33 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
     batch size and device give the same completions (the batch size changes the samples).
 
     The sampling settings and every prompt are checked here, before the first record is asked for, so a bad
-    setting or an empty prompt fails before any output is written."""
+    setting or an empty prompt fails before any output is written. `fit`: how a prompt over the window is fitted
+    (`fit_prompt`); with `comments` each record also holds `prompt_fit` (the default, `tokens`, writes the records of
+    before, unchanged)."""
     length = int(runtime.config.model.prefix_len)
     _set_sampling(runtime, temperature, top_k, top_p)
     encoded = []
     for item in prompts:
         text, suffix = split_trailing_whitespace(item["prompt"])
-        ids = runtime.tokenizer.pre_tokenizer.encode(text)
+        ids, fitted = fit_prompt(text, runtime.tokenizer.pre_tokenizer.encode, length, fit)
         if not ids:
             raise ValueError(f"prompt {item['name']!r} is empty")
         require_prompt_pad(runtime, ids, length)
-        encoded.append((item["name"], ids, suffix))
+        encoded.append((item["name"], ids, suffix, fitted))
 
     @torch.no_grad()
     def records() -> Iterator[dict]:
-        for name, ids, suffix in encoded:
+        for name, ids, suffix, fitted in encoded:
             prompt, _ = prompt_window(ids, length, runtime.pad)
             torch.manual_seed(prompt_seed(seed, name))
             written = _sample_windows(runtime, prompt, samples, windows, batch_size)
             healed = [heal_completion(runtime.decode(row), suffix) for row in written]
-            yield {"name": name, "completions": [text for text, _ in healed], "prompt_tokens": len(ids),
-                   "padded": len(ids) < length, "whitespace_mismatch": sum(not aligned for _, aligned in healed)}
+            record = {"name": name, "completions": [text for text, _ in healed],
+                      "prompt_tokens": fitted["prompt_tokens"], "padded": len(ids) < length,
+                      "whitespace_mismatch": sum(not aligned for _, aligned in healed)}
+            if fit != "tokens":
+                record["prompt_fit"] = {**fitted, "tokens_given": min(len(ids), length)}
+            yield record
 
     return records()
 
@@ -414,6 +453,7 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
     from ncm_train.evaluation import continuation_metrics, generator_metrics
     from ncm_train.export import FINGERPRINT_KEY, GENERATOR_FILE, TOKENIZER_FILE, WEIGHTS_EMA_KEY, WEIGHTS_KEY
     from ncm_train.generator_trainer import load_frozen_tokenizer
+    from ncm_train.pairs import PromptPairs
     from ncm_train.runtime import pick_device, pick_precision
     from ncm_train.upstream import encode_codes, level_lengths, use_upstream
 
@@ -467,12 +507,15 @@ def evaluate_export(checkpoint_dir: str | Path, config, baseline: str | Path | N
         short_note = (f"not measured: no short pairs (no validation story holds continuation.min_prompt_tokens "
                       f"({int(config.continuation.min_prompt_tokens)}) tokens and {pairs.min_successor_tokens} more)")
     # which weights each file holds (`inference.weights`, as `continue` reports them) and the EMA's record
+    # pairs from files (data.pairs_dir): every prompt has the data's own length, padded and masked
+    pairs_prompt_pad = int(prompt_pad) if isinstance(pairs, PromptPairs) else None
     result = {"checkpoint_dir": str(checkpoint_dir), "weights": inference.get(WEIGHTS_KEY) or "not recorded",
               "weights_ema": inference.get(WEIGHTS_EMA_KEY), "pairs": pairs.full_count,
               "short_pairs": short_note or pairs.short_count,
               "continuation": continuation_metrics(vqvae, model, pairs, int(config.data.eos_token_id), numbers,
                                                    batch_size, max_windows,
-                                                   short_windows=None if short_note else max_windows)}
+                                                   short_windows=None if short_note else max_windows,
+                                                   prompt_pad_token_id=pairs_prompt_pad)}
     eos, first_length = int(config.data.eos_token_id), level_lengths(vqvae)[0]
     indices = pairs.evaluation_indices(max_windows)
     if base is not None:

@@ -299,9 +299,11 @@ def encode_for_config(config, splits: tuple[str, ...], out: str | Path | None = 
                       limit: int | None = None, overwrite: bool = False) -> list[dict]:
     """`ncm-train encode-codes`: encode the windows of `splits` exactly as a generator run with `config`
     cuts them, with its frozen tokenizer, into `out` (default: the config's `data.codes_dir`). With continuation
-    these are the successor windows of its pairs (the prompts are read as tokens)."""
-    from ncm_train.data import WindowPairs, generator_windows
+    these are the successor windows of its pairs (the prompts are read as tokens); with `data.pairs_dir` the targets
+    of its pairs, fitted to the window (tokens, end token, pad), and the cache is tied to the npz's SHA-256."""
+    from ncm_train.data import WindowPairs, generator_windows, split_data_file
     from ncm_train.generator_trainer import load_frozen_tokenizer
+    from ncm_train.pairs import PromptPairs
     from ncm_train.runtime import pick_device, release_cached_memory
     from ncm_train.upstream import use_upstream
 
@@ -316,12 +318,13 @@ def encode_for_config(config, splits: tuple[str, ...], out: str | Path | None = 
     results = []
     for split in splits:
         windows = generator_windows(config, split, int(vqvae.context_length))
-        kind = "successor windows of prompt-and-window pairs" if isinstance(windows, WindowPairs) else "windows"
+        kind = ("targets of prompt-and-target pairs" if isinstance(windows, PromptPairs) else
+                "successor windows of prompt-and-window pairs" if isinstance(windows, WindowPairs) else "windows")
         print(f"[encode-codes] {split}: {len(windows):,} {kind} of {windows.spec.length} tokens "
               f"({windows.spec.mode}/{windows.spec.short_stories}) on {torch_device}, "
               f"{codes_dtype(codebook_sizes(vqvae)).name} codes, {sum(level_lengths(vqvae))} per window -> {out}",
               flush=True)
-        result = encode_split(vqvae, fingerprint, config.tokenizer.path, windows, config.data[f"{split}_bin"], out,
+        result = encode_split(vqvae, fingerprint, config.tokenizer.path, windows, split_data_file(config, split), out,
                               split, limit=limit, overwrite=overwrite)
         print(f"[encode-codes] {split}: {result['status']}, {result['windows']:,} windows encoded in "
               f"{result['seconds']:.1f} s", flush=True)

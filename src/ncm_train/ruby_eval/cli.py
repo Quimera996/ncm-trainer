@@ -1,11 +1,12 @@
-"""Command line: `ncm-train ruby-eval reference | syntax | judge-ppl | texts | prompts | passk`.
+"""Command line: `ncm-train ruby-eval reference | syntax | judge-ppl | texts | prompts | passk | repair-loop`.
 
 `syntax` and `judge-ppl` score a samples JSONL (`ncm-train generate --format jsonl`, or {"text": ...}) next to
 real held-out windows: `--reference FILE` (written by `reference`) or N windows of a training config's
 validation split (`--config`, default configs/ruby/generator.yaml) drawn with `--seed`. Reports: JSON to `--out`
 (and stdout), a Markdown table to stderr. `texts` writes the file a llama.cpp judge reads (`llama-perplexity
--f`) and counts repeats. `prompts` and `passk`: MultiPL-E Ruby pass@k of a continuation model. Guide:
-docs/ruby.md."""
+-f`) and counts repeats. `prompts` and `passk`: MultiPL-E Ruby pass@k of a continuation model. `repair-loop`:
+completions of a continuation model checked by Prism and repaired by the model (`ncm_train.ruby_eval.repair`), for
+`passk`. Guide: docs/ruby.md."""
 
 from __future__ import annotations
 
@@ -97,6 +98,34 @@ def add_parser(commands) -> argparse.ArgumentParser:
     pk.add_argument("--results", help="write one JSON line per program here")
     pk.add_argument("--force", action="store_true", help="overwrite an existing --results file")
     pk.add_argument("--out", help="write the JSON summary here")
+
+    rl = sub.add_parser("repair-loop", help="complete MultiPL-E Ruby prompts with a continuation model, parse each "
+                                            "completion with Prism and let the model repair it (nothing is run)")
+    rl.add_argument("--checkpoint-dir", required=True, help="export directory of a continuation model (M2.1)")
+    rl.add_argument("--dataset", required=True, help="humaneval-rb, mbpp-rb, or a problems parquet / JSONL "
+                                                     "(`prompts` writes one)")
+    rl.add_argument("--data-dir", default="data/multipl-e")
+    rl.add_argument("--out", required=True, help="completions JSONL for `passk --completions` (refused if it exists)")
+    rl.add_argument("--trace", help="trace JSONL of every step (default: <out>.trace.jsonl)")
+    rl.add_argument("--samples", type=int, default=1, help="completions per problem (default 1)")
+    rl.add_argument("--max-repairs", type=int, default=3,
+                    help="repairs per sample after the first completion (default 3: at most 4 windows per sample)")
+    rl.add_argument("--batch-size", type=int, help="windows drawn at a time (default: all of a step at once); as "
+                                                   "for `continue`, the samples depend on it")
+    rl.add_argument("--limit", type=int, help="the first N problems only")
+    rl.add_argument("--seed", type=int, default=7)
+    rl.add_argument("--temperature", type=float, help="default: the export's generation.temperature; 0 = greedy")
+    rl.add_argument("--top-k", type=int)
+    rl.add_argument("--top-p", type=float)
+    rl.add_argument("--device", default="auto")
+    rl.add_argument("--precision", default="fp32", choices=["fp32", "bf16"], help="bf16 is used on CUDA only")
+    rl.add_argument("--ruby", default="ruby", help="Ruby >= 3.4 (Prism)")
+    rl.add_argument("--fit-prompt", choices=["tokens", "comments"], default="comments",
+                    help="a prompt over 128 tokens: comments = drop whole comment lines from the top first (default, "
+                         "as the M2.1 pairs were made), tokens = keep its last 128 tokens (as `continue` by default). "
+                         "Compare runs made with the same rule")
+    rl.add_argument("--pairs-manifest", help="manifest.json of the M2.1 pairs: warn when the Ruby or Prism version it "
+                                             "records differs from this one's")
     return parser
 
 
@@ -326,6 +355,84 @@ def _passk(args) -> None:
     _emit(summary, "\n".join(lines), args.out)
 
 
+def _repair_loop(args, model=None) -> dict:
+    """`repair-loop`: completions, trace and summary (`ncm_train.ruby_eval.repair`). The completions and the trace are
+    written as `<file>.<pid>-<random>.partial` and renamed when every problem is done; the summary goes to stdout and
+    `<out>.meta.json`. `model`: a `repair.Model` to use instead of the export (tests)."""
+    import secrets
+
+    from ncm_train.ruby_eval import passk, repair
+    from ncm_train.ruby_eval.syntax import PrismError, PrismParser
+
+    out = Path(args.out)
+    trace = Path(args.trace) if args.trace else out.with_name(out.name + ".trace.jsonl")
+    meta = out.with_name(out.name + ".meta.json")
+    for path in (out, trace, meta):
+        if path.exists():
+            raise _fail("repair-loop", f"{path} exists")
+    for name in ("samples", "batch_size", "limit"):
+        if getattr(args, name) is not None and getattr(args, name) < 1:
+            raise _fail("repair-loop", f"--{name.replace('_', '-')} must be at least 1")
+    if args.max_repairs < 0:
+        raise _fail("repair-loop", "--max-repairs must be at least 0")
+    try:
+        problems = list(passk.load_problems(args.dataset, args.data_dir).values())[: args.limit]
+        if not problems:
+            raise ValueError(f"no problems in {args.dataset}")
+        provenance, sampling = {}, {}
+        if model is None:
+            from ncm_train.continuation import _set_sampling, load_runtime
+
+            runtime = load_runtime(args.checkpoint_dir, args.device, args.precision)
+            sampling = _set_sampling(runtime, args.temperature, args.top_k, args.top_p)
+            provenance = runtime.provenance
+            model = repair.RuntimeModel(runtime)
+        parser = PrismParser(args.ruby)
+    except (OSError, ValueError, KeyError, PrismError) as error:
+        raise _fail("repair-loop", error) from error
+
+    def seed_for(name: str):
+        def seed() -> None:
+            import torch
+
+            from ncm_train.continuation import prompt_seed
+
+            torch.manual_seed(prompt_seed(args.seed, name))
+        return seed
+
+    tag = f"{os.getpid()}-{secrets.token_hex(3)}"
+    partial_out, partial_trace = (path.with_name(f"{path.name}.{tag}.partial") for path in (out, trace))
+    started, records = time.monotonic(), []
+    versions = repair.ruby_versions(args.ruby)
+    for warning in repair.version_warnings(versions, args.pairs_manifest):
+        _log(f"repair-loop warning: {warning}")
+    loop = repair.RepairLoop(model, parser, args.max_repairs, args.batch_size, fit=args.fit_prompt)
+    try:
+        with partial_out.open("x", encoding="utf-8") as completions, partial_trace.open("x", encoding="utf-8") as steps:
+            for number, (record, lines) in enumerate(loop.run(problems, args.samples, seed_for), 1):
+                completions.write(json.dumps(record) + "\n")
+                completions.flush()
+                steps.writelines(json.dumps(line) + "\n" for line in lines)
+                steps.flush()
+                records.append(record)
+                _log(f"repair-loop {number}/{len(problems)} {record['name']}: {record['windows']} windows, "
+                     f"{record['clean']}/{args.samples} parse clean ({record['repaired']} after a repair)")
+    except (ValueError, PrismError) as error:
+        raise _fail("repair-loop", f"{error} (partial output in {partial_out})") from error
+    finally:
+        parser.close()
+    partial_out.rename(out)
+    partial_trace.rename(trace)
+    summary = {**repair.summarize(records, args.samples, args.max_repairs), "dataset": str(args.dataset),
+               "seed": args.seed, "batch_size": args.batch_size, "fit_prompt": args.fit_prompt, "sampling": sampling,
+               **versions, **provenance,
+               "out": str(out), "trace": str(trace), "seconds": round(time.monotonic() - started, 1)}
+    meta.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    shown = {key: value for key, value in summary.items() if key != "windows_by_problem"}
+    print(json.dumps(shown), flush=True)
+    return summary
+
+
 def run(args: argparse.Namespace) -> None:
     command = args.ruby_command
     _check_out(command, args.out)
@@ -344,5 +451,7 @@ def run(args: argparse.Namespace) -> None:
         _texts(args)
     elif command == "prompts":
         _prompts(args)
+    elif command == "repair-loop":
+        _repair_loop(args)
     else:
         _passk(args)

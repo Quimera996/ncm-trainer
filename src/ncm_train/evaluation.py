@@ -300,7 +300,7 @@ def _pair_sums(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, indices: n
 @torch.no_grad()
 def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, eos_token_id: int,
                          precision: Precision, batch_size: int, max_windows: int = 0, codes=None,
-                         short_windows: int | None = None) -> dict:
+                         short_windows: int | None = None, prompt_pad_token_id: int | None = None) -> dict:
     """Validation cross-entropy of a continuation model on the first `max_windows` pairs of `pairs` (`WindowPairs`;
     0 = all), with clean conditioning: the next window given its prompt. `codes`: the cached codes of the successor
     windows (a `CodesCache` over the same pairs), else they are encoded.
@@ -319,7 +319,12 @@ def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, 
     `short_windows` short pairs (`WindowPairs.short_evaluation_indices`: a file's first tokens as the prompt, padded
     and masked) follow with the prefix `short_` (`short_windows` their count), and the short pairs' cross-entropy by
     prompt length (`prompt_length_buckets`): `short_cross_entropy_by_prompt_length` and
-    `short_windows_by_prompt_length`, keyed "first-last" tokens (empty buckets left out)."""
+    `short_windows_by_prompt_length`, keyed "first-last" tokens (empty buckets left out).
+
+    `prompt_pad_token_id`: the prompts of the main set are padded with it and masked (pairs from files,
+    `ncm_train.pairs.PromptPairs`, whose prompts have the data's own lengths). Pairs with kinds (`pairs.kinds`) add
+    `cross_entropy_by_kind` and `windows_by_kind`, keyed by kind name (`ncm_train.pairs.KINDS`; absent kinds left
+    out)."""
     from ncm_train.conditioning import predicted_lengths
 
     was_training = model.training
@@ -329,7 +334,8 @@ def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, 
     indices = pairs.evaluation_indices(max_windows)
     if len(indices) == 0:
         raise ValueError("No evaluation windows")
-    sums = _pair_sums(vqvae, model, pairs, indices, eos_token_id, precision, batch_size, codes)
+    sums = _pair_sums(vqvae, model, pairs, indices, eos_token_id, precision, batch_size, codes,
+                      pad_token_id=prompt_pad_token_id)
     count = len(indices)
     per_position = sums["loss"] / count
     result = {
@@ -341,6 +347,17 @@ def continuation_metrics(vqvae: torch.nn.Module, model: torch.nn.Module, pairs, 
         "mismatched_cross_entropy": float((sums["mismatched"] / count).mean()),
         "predicted_level_lengths": lengths,
     }
+    if hasattr(pairs, "kinds"):
+        from ncm_train.pairs import KINDS
+
+        kinds = torch.from_numpy(pairs.kinds(indices))
+        result["cross_entropy_by_kind"], result["windows_by_kind"] = {}, {}
+        for number, name in enumerate(KINDS):
+            inside = kinds == number
+            if inside.any():
+                result["cross_entropy_by_kind"][name] = float(sums["rows"][inside].sum()
+                                                              / (int(inside.sum()) * sum(lengths)))
+                result["windows_by_kind"][name] = int(inside.sum())
     if short_windows is not None:
         short = pairs.short_evaluation_indices(short_windows)
         if len(short) == 0:
