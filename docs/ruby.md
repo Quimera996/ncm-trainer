@@ -2,7 +2,7 @@
 
 Train NCM on your own Ruby code, sample from it and score it. Start with the [README](../README.md).
 
-Ours: [huggingface.co/Quimera996/ncm-ruby](https://huggingface.co/Quimera996/ncm-ruby) (coming soon). About
+Ours: [huggingface.co/Quimera996/ncm-ruby](https://huggingface.co/Quimera996/ncm-ruby). About
 2.3B tokens of Ruby code; the data is not released. Configs, code and tools are. Bring your own Ruby.
 
 ## Data
@@ -53,7 +53,7 @@ Three runs, one after the other.
 | --- | --- | --- | --- |
 | Compressor | `configs/ruby/compressor.yaml` | 30,000 x 4,096 windows (paper Table 5) | reconstruction 99.889 %, all validation windows |
 | Generator | `configs/ruby/generator.yaml` | cosine over 50,000 x 2,048 (paper Table 6), stopped at 15,000, weight EMA | valid cross-entropy 2.0200 (EMA) |
-| Continuation | `configs/ruby/generator_continuation.yaml` | 10,000 x 1,024 pairs, from the generator's `step_00015000.pt` (EMA) | coming soon |
+| Continuation | `configs/ruby/generator_continuation.yaml` | 10,000 x 1,024 pairs, from the generator's `step_00015000.pt` (EMA) | continuation cross-entropy 1.60 (generator: 2.11) |
 
 ```sh
 # 1. compressor
@@ -94,7 +94,7 @@ uv run ncm-train generate --checkpoint-dir artifacts/ncm-ruby --samples 4 --temp
 
 - Recommended: temp 0.8, top-p 0.9. Lower temperature: lower Gen. PPL, but more repeats and doubled words.
 - 128-token windows, no prompt. Windows can start mid-file.
-- Continuation model: `uv run ncm-train continue --checkpoint-dir artifacts/ruby-continuation --prompt-file my.rb`.
+- Continuation model: `uv run ncm-train continue --checkpoint-dir artifacts/ncm-ruby/continuation --prompt-file my.rb`.
 
 ## Evaluate
 
@@ -162,4 +162,4 @@ uv run ncm-train ruby-eval passk --dataset humaneval-rb.jsonl --completions comp
   exit 0 within 5 s. pass@k: the unbiased estimator of Chen et al. (2021).
 - `passk` runs model-written code on your machine. Each program gets its own temp dir, process group and
   limits. Not a sandbox: use a container or VM.
-- `mbpp-rb` works the same. Ours: coming soon.
+- `mbpp-rb` works the same. Ours, both benchmarks: [README](../README.md#ruby).

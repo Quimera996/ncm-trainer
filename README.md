@@ -104,8 +104,8 @@ Details: [docs/guide.md](docs/guide.md#continuation).
 
 ## Ruby
 
-Second model: NCM on Ruby code. Our BPE, our compressor, our generator, about 100M params.
-Weights: [huggingface.co/Quimera996/ncm-ruby](https://huggingface.co/Quimera996/ncm-ruby) (coming soon).
+Second model: NCM on Ruby code. Our BPE, our compressor, our generator, about 90M params.
+Weights: [huggingface.co/Quimera996/ncm-ruby](https://huggingface.co/Quimera996/ncm-ruby).
 Data: about 2.3B tokens of Ruby code; the data is not released.
 
 Gen. PPL (lower is better). Judge: Ternary Bonsai 2.5 27B, llama.cpp `llama-perplexity`, context 512.
@@ -124,7 +124,42 @@ Gen. PPL (lower is better). Judge: Ternary Bonsai 2.5 27B, llama.cpp `llama-perp
 - Lower temperature: lower Gen. PPL, but more repeats. 0.8 is the trade-off.
 - Not comparable with the TinyStories numbers: other data, other judge.
 
+Continuation model: 10,000 more updates from the 15,000 generator, with a 128-token prompt before each
+window. Held-out windows:
+
+| Model | Continuation cross-entropy | Greedy token accuracy |
+| --- | --- | --- |
+| 15,000 generator, prompt ignored | 2.11 | 0.7 % |
+| **Continuation** | **1.60** | **4.5 %** |
+
+MultiPL-E Ruby, 20 samples per problem:
+
+| Benchmark | Sampling | pass@1 | pass@10 | Problems solved |
+| --- | --- | --- | --- | --- |
+| HumanEval-rb, 161 problems | temp 0.2 | 0.0 % | 0.0 % | 0 |
+| HumanEval-rb | temp 0.8, top-p 0.95 | 0.06 % | 0.62 % | 2 |
+| MBPP-rb, 397 problems | temp 0.2 | 0.01 % | 0.13 % | 1 |
+| MBPP-rb | temp 0.8, top-p 0.95 | 0.01 % | 0.13 % | 1 |
+
+- About 85 % of the programs do not parse. The prompt steers the model, but at 90M params it writes
+  Ruby-shaped code, not working code. M3 tests what scale changes.
+
 Train on your own Ruby code, sample, score (syntax, Gen. PPL, pass@k): [docs/ruby.md](docs/ruby.md).
+
+## Support
+
+We pay for GPU rental out of pocket. Every hour and every dollar is in [docs/costs.md](docs/costs.md).
+
+| Milestone | Model | Data | GPU time | Cost |
+| --- | --- | --- | --- | --- |
+| M1, done | TinyStories, [ncm-tinystories](https://huggingface.co/Quimera996/ncm-tinystories) | TinyStories | ~99 h on our RTX 4070 | about $5 (power) |
+| M2, done | Ruby, about 90M params | about 2.3B tokens of Ruby code; the data is not released | one RTX 5090 | about $32 |
+| **M3a** | 300M params | 6B public tokens | ~120 h on one RTX 5090 | **about $60** |
+| **M3** | 0.5-1B params (0.7B planned) | about 20B public tokens | about 1,060 h on one RTX 5090 | **about $530** (about $750 on one H100) |
+| M4 | 2-3B params | about 50B tokens | - | about $4,000-5,000 |
+
+How to help: [GitHub Sponsors](https://github.com/sponsors/Quimera996) (0 % fee on personal sponsorships).
+Giving GPU time comes with M3.
 
 ## Tests
 
