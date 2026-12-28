@@ -11,11 +11,13 @@ Every GPU hour and dollar we spend. Start with the [README](../README.md).
 | M2 generator, 15,000 updates x 2,048 windows | one RTX 5090, vast.ai | ~23 | ~8.80 | valid CE 2.0200 (EMA), Gen. PPL 19.8 +- 0.3 (temp 0.8, top-p 0.9) |
 | M2 generator, runs lost to interrupted machines | cheap interruptible GPUs, vast.ai | ~10 | ~5.90 | - |
 | M2 continuation, 10,000 updates | one RTX 5090, vast.ai | ~25 | ~9.50 | continuation CE 1.60 (15k generator: 2.11); MultiPL-E Ruby pass@1 0.0 % (HumanEval) and 0.01 % (MBPP), temp 0.2 |
+| M2.1 fine-tune, 5,000 updates x 1,024 pairs (function, repair, continuation) | one RTX 5080, vast.ai | ~11 | ~2.50 | MultiPL-E Ruby syntax errors, temp 0.2: HumanEval 64 % (51 % with the repair loop), MBPP 68 % (53 %); problems solved about 0 |
 | Tests and benchmarks | various, vast.ai | - | ~2.70 | - |
-| **Total** | | | **~37** | |
+| **Total** | | | **~39.50** | |
 
 - vast.ai bills per machine and day. The M2 split by run is matched by date, so it is approximate.
 - Interrupted machines are cheaper per hour, but we lost about $6 of runs to them. Now we train on-demand.
+- M2.1 scoring ran on a Mac (Apple M5), no GPU rental.
 - Gen. PPL judges differ: M1 uses GPT-2 large (upstream `evaluate.py`), M2 uses Ternary Bonsai 2.5 27B.
   Do not compare M1 and M2 numbers. Real Ruby scores 7.12 +- 0.09 on the M2 judge.
 
