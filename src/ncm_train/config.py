@@ -104,6 +104,8 @@ tokenizer:
   path: ???             # an exported tokenizer.pt (ours or the official one); frozen
 data:
   codes_dir: null       # codes of the frozen tokenizer written by `ncm-train encode-codes`; null = encode every batch
+  pairs_dir: null       # continuation pairs from files (pairs_{train,validation}.npz, manifest.json, see
+                        # ncm_train/pairs.py) instead of the .bin windows; null = pairs cut from data.*_bin
 model: ???              # upstream model block
 generation:             # written into the export
   temperature: 1.0
@@ -138,6 +140,10 @@ train:
     decay: 0.999             # GUESS: neither the paper nor upstream states a decay
     warmup: true             # true: decay min(decay, (1 + n) / (10 + n)) at EMA update n; false: constant decay
     device: cpu              # cpu: in host memory (no GPU memory) | model: on the model's device
+checkpoint:
+  keep_best_kinds: null      # with data.pairs_dir: kinds (function, repair, continuation) whose validation
+                             # cross-entropy (EMA weights when there are) picks the best checkpoint, copied to
+                             # <run_dir>/best/best.pt at every evaluation that improves it; null = none
 """
 
 
@@ -281,6 +287,8 @@ LEGACY_VALUES = {
     },
     "generator": {
         "data.codes_dir": None,
+        "data.pairs_dir": None,
+        "checkpoint.keep_best_kinds": None,
         "train.prefetch_batches": False,
         "train.level_attention": False,
         "train.flex_attention": False,
@@ -537,6 +545,10 @@ def _validate_continuation(config: DictConfig) -> None:
     _number(config, "continuation.short_prompt_line_end", minimum=0, maximum=1)
     short = float(config.continuation.short_prompt_fraction) > 0
     if not enabled:
+        if OmegaConf.select(config, "data.pairs_dir") is not None:
+            raise ValueError("data.pairs_dir needs continuation.enabled: true (its pairs are a prompt and a target)")
+        if OmegaConf.select(config, "checkpoint.keep_best_kinds") is not None:
+            raise ValueError("checkpoint.keep_best_kinds needs data.pairs_dir (its validation pairs have kinds)")
         if short:
             raise ValueError("continuation.short_prompt_fraction needs continuation.enabled: true (short prompts are "
                              "prompts of continuation pairs)")
@@ -557,6 +569,32 @@ def _validate_continuation(config: DictConfig) -> None:
     _number(config, "model.prefix_len", minimum=1, whole=True)
     if config.train.flex_attention:
         raise ValueError("continuation does not support train.flex_attention yet; use train.level_attention")
+    _validate_pairs_dir(config)
+
+
+def _validate_pairs_dir(config: DictConfig) -> None:
+    """`data.pairs_dir`: pairs from files, for a continuation model whose prompts are padded and masked."""
+    pairs_dir = OmegaConf.select(config, "data.pairs_dir")
+    if pairs_dir is None:
+        if OmegaConf.select(config, "checkpoint.keep_best_kinds") is not None:
+            raise ValueError("checkpoint.keep_best_kinds needs data.pairs_dir (its validation pairs have kinds)")
+        return
+    if not isinstance(pairs_dir, str) or not pairs_dir:
+        raise ValueError(f"data.pairs_dir must be a directory path or null, got {pairs_dir!r}")
+    if OmegaConf.select(config, "model.prefix_pad_token_id") is None:
+        raise ValueError("data.pairs_dir needs model.prefix_pad_token_id: its prompts are padded with it and masked")
+    if config.data.pad_token_id is None:
+        raise ValueError("data.pairs_dir needs data.pad_token_id: its targets are padded with it after the end token")
+    kinds = OmegaConf.select(config, "checkpoint.keep_best_kinds")
+    if kinds is not None:
+        from ncm_train.pairs import KINDS
+
+        names = list(kinds) if isinstance(kinds, ListConfig) else None
+        if not names or any(name not in KINDS for name in names):
+            raise ValueError(f"checkpoint.keep_best_kinds must be a list of {', '.join(KINDS)} or null, got {kinds!r}")
+    if float(config.continuation.short_prompt_fraction) > 0:
+        raise ValueError("data.pairs_dir takes every pair from its files; continuation.short_prompt_fraction (short "
+                         "prompts cut from the .bin files) must be 0")
 
 
 def _unknown_keys(defaults: DictConfig, config: DictConfig, prefix: str = "") -> list[str]:

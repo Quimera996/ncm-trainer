@@ -170,6 +170,11 @@ def build_parser() -> argparse.ArgumentParser:
     cont.add_argument("--top-p", type=float)
     cont.add_argument("--device", default="auto")
     cont.add_argument("--precision", default="fp32", choices=["fp32", "bf16"], help="bf16 is used on CUDA only")
+    cont.add_argument("--fit-prompt", choices=["tokens", "comments"], default="tokens",
+                      help="with --prompts-jsonl, a prompt over 128 tokens: tokens = keep its last 128 tokens "
+                           "(default, as before); comments = drop whole comment lines from the top first, keeping the "
+                           "def line and one comment line, as the M2.1 pairs were made (then the token cut). Compare "
+                           "runs made with the same rule")
     cont.add_argument("--out", help="also write the result as JSON; with --prompts-jsonl the completions as JSONL "
                                     "(required, refused if it exists) and the run's summary as <out>.meta.json")
 
@@ -390,7 +395,7 @@ def _continue_jsonl(args: argparse.Namespace) -> None:
         # checks the sampling settings and encodes every prompt now: a bad flag or an empty prompt writes nothing
         records = continue_jsonl(runtime, prompts, samples=args.samples, windows=args.windows, seed=args.seed,
                                  temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
-                                 batch_size=args.batch_size)
+                                 batch_size=args.batch_size, fit=args.fit_prompt)
     except (FileExistsError, FileNotFoundError, ValueError) as error:
         raise SystemExit(f"ncm-train continue: {error}") from error
     length = int(runtime.config.model.prefix_len)
@@ -402,7 +407,8 @@ def _continue_jsonl(args: argparse.Namespace) -> None:
                 stream.write(completion_line(record))
                 stream.flush()
                 padded += int(record["padded"])
-                longer += int(record["prompt_tokens"] > length)
+                fitted = record.get("prompt_fit")
+                longer += int(record["prompt_tokens"] > length if fitted is None else fitted["rule"] == "last tokens")
                 mismatched += record["whitespace_mismatch"]
                 print(f"[continue] {number}/{len(prompts)} {record['name']}: {record['prompt_tokens']} prompt tokens"
                       f"{' (padded)' if record['padded'] else ''}", file=sys.stderr, flush=True)
@@ -421,7 +427,8 @@ def _continue_jsonl(args: argparse.Namespace) -> None:
     summary = {"prompts": len(prompts), "samples_per_prompt": args.samples,
                "batch_size": min(args.batch_size or args.samples, args.samples), "windows": args.windows,
                "seed": args.seed,
-               "window_tokens": length, "padded_prompts": padded, "prompts_cut_to_last_window": longer,
+               "window_tokens": length, "fit_prompt": args.fit_prompt, "padded_prompts": padded,
+               "prompts_cut_to_last_window": longer,
                "whitespace_mismatch_samples": mismatched,
                "sampling": {key: runtime.sampling[key] for key in ("temperature", "top_k", "top_p")},
                **provenance, "prompts_jsonl": str(args.prompts_jsonl), "out": str(out),

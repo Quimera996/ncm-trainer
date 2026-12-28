@@ -129,6 +129,9 @@ upstream `generate()` and `generate.py` load the export unchanged.
   and records each file's `weights` and `weights_ema`. It also scores the config's short pairs
   (`short_*`, by prompt length) whatever `short_prompt_fraction` says, so a model trained on full
   prompts only gets measured on short ones too.
+- **Pairs from files.** `data.pairs_dir`: prompt -> target pairs from npz files instead of the `.bin`
+  windows, drawn by weight. Prompts padded at the end and masked, targets end with the end token then pad.
+  Format and recipe: [ruby.md](ruby.md#m21-fine-tune-on-chosen-pairs).
 - **Batch 16.** 768 positions per sequence: batch 32 does not fit 12 GB. The machine files set 32,
   so pass `train.batch_size=16`. Estimate (not measured): about 78 pairs/s on the 4070, 36 h for
   the recipe; about 8 h on an H100.

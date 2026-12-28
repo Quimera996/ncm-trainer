@@ -778,7 +778,7 @@ def test_resume_fills_keys_an_old_checkpoint_lacks_with_what_its_code_did():
     assert generator["train"]["prefetch_batches"] is False  # the generator did not prefetch (default true now)
     assert generator["train"]["level_attention"] is False and generator["train"]["loss_chunk_windows"] == 0
     assert generator["train"]["compile_cache_limit"] == 8 and generator["checkpoint"]["keep_milestones"] is False
-    assert generator["data"] == {"codes_dir": None} and generator["train"]["deadline_unix"] is None
+    assert generator["data"] == {"codes_dir": None, "pairs_dir": None} and generator["train"]["deadline_unix"] is None
     assert generator["train"]["max_steps"] == 5 and generator["checkpoint"]["every_steps"] == 3  # kept
     assert "corruption" not in generator["train"]  # neither legacy nor neutral: stays missing, a change is named
     tokenizer = with_defaults(saved, "tokenizer")

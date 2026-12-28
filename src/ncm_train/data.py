@@ -34,6 +34,7 @@ STREAM_CORRUPTION = 1
 STREAM_TORCH = 2
 STREAM_UNIGRAM = 3
 STREAM_SHORT_PROMPTS = 4
+STREAM_PAIRS = 5  # the pairs of an update drawn from files (`ncm_train.pairs.PromptPairs.update_indices`)
 
 # The cut of every file's short prompt (`ShortPrompts`) is drawn from this seed, not from the run's: a split has the
 # same short pairs in every run, so the validation metrics of two runs are measured on the same pairs.
@@ -621,18 +622,42 @@ def short_prompt_settings(config, vocab: dict[int, bytes] | None = None) -> Shor
                         line_end, int(prompt_pad), *tables)
 
 
+def uses_pairs_files(config) -> bool:
+    """Whether a generator config takes its continuation pairs from `data.pairs_dir` (`ncm_train.pairs`)."""
+    from omegaconf import OmegaConf
+
+    return bool(OmegaConf.select(config, "data.pairs_dir", default=None))
+
+
+def split_data_file(config, split: str) -> Path:
+    """The file a split's windows come from, as a codes cache records it: the `.bin` token stream, or with
+    `data.pairs_dir` the split's npz."""
+    if uses_pairs_files(config):
+        from ncm_train.pairs import pairs_file
+
+        return pairs_file(config.data.pairs_dir, split)
+    return Path(config.data[f"{split}_bin"])
+
+
 def generator_windows(config, split: str, window_length: int, short_prompts: bool | None = None,
-                      vocab: dict[int, bytes] | None = None):
+                      vocab: dict[int, bytes] | None = None, update_batch: int | None = None,
+                      vocab_size: int | None = None):
     """The windows a generator run with `config` trains and evaluates on: `open_windows`, or with continuation the
     `open_pairs` of one prompt window (`model.prefix_len` must be the window length). `short_prompts`: with the
     short pairs of `short_prompt_settings` (None: when `continuation.short_prompt_fraction` is above 0); `vocab`:
-    the tokenizer's BPE vocabulary, else read beside `tokenizer.path` when needed."""
+    the tokenizer's BPE vocabulary, else read beside `tokenizer.path` when needed. With `data.pairs_dir` the pairs of
+    its files (`ncm_train.pairs.PromptPairs`; `short_prompts` and `vocab` do not apply, `update_batch` is the pairs of
+    one update, `vocab_size` the tokenizer's, to refuse ids outside it)."""
     if not config.get("continuation", {}).get("enabled", False):
         return open_windows(config.data, split, window_length)
     prefix = int(config.model.prefix_len)
     if prefix != int(window_length):
         raise ValueError(f"continuation: model.prefix_len ({prefix}) must equal the window length ({window_length}): "
                          f"the prompt is the window before (one window for now)")
+    if uses_pairs_files(config):
+        from ncm_train.pairs import open_prompt_pairs
+
+        return open_prompt_pairs(config, split, window_length, update_batch=update_batch, vocab_size=vocab_size)
     prompt_pad = config.model.get("prefix_pad_token_id")
     if short_prompts is None:
         short_prompts = float(config.continuation.get("short_prompt_fraction", 0.0)) > 0
