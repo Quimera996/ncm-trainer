@@ -1,12 +1,14 @@
-"""Command line: `ncm-train ruby-eval reference | syntax | judge-ppl | texts | prompts | passk | repair-loop`.
+"""Command line: `ncm-train ruby-eval reference | syntax | judge-ppl | texts | prompts | passk | search |
+search-show | search-link | repair-loop`.
 
 `syntax` and `judge-ppl` score a samples JSONL (`ncm-train generate --format jsonl`, or {"text": ...}) next to
 real held-out windows: `--reference FILE` (written by `reference`) or N windows of a training config's
 validation split (`--config`, default configs/ruby/generator.yaml) drawn with `--seed`. Reports: JSON to `--out`
 (and stdout), a Markdown table to stderr. `texts` writes the file a llama.cpp judge reads (`llama-perplexity
--f`) and counts repeats. `prompts` and `passk`: MultiPL-E Ruby pass@k of a continuation model. `repair-loop`:
-completions of a continuation model checked by Prism and repaired by the model (`ncm_train.ruby_eval.repair`), for
-`passk`. Guide: docs/ruby.md."""
+-f`) and counts repeats. `prompts` and `passk`: MultiPL-E Ruby pass@k of a continuation model. `search`: its
+completions by syntax-guided search (`search.py`), `search-show` one problem's search tree, `search-link` the
+trace with each final completion's test result. `repair-loop`: completions of a continuation model checked by
+Prism and repaired by the model (`ncm_train.ruby_eval.repair`), for `passk`. Guide: docs/ruby.md."""
 
 from __future__ import annotations
 
@@ -126,6 +128,49 @@ def add_parser(commands) -> argparse.ArgumentParser:
                          "Compare runs made with the same rule")
     rl.add_argument("--pairs-manifest", help="manifest.json of the M2.1 pairs: warn when the Ruby or Prism version it "
                                              "records differs from this one's")
+    se = sub.add_parser("search", help="completions of MultiPL-E Ruby problems by syntax-guided search: windows "
+                                       "checked by Prism, the unfinished ones continued (docs/ruby.md)")
+    se.add_argument("--checkpoint-dir", required=True, help="export directory of a continuation model")
+    se.add_argument("--dataset", required=True, help="humaneval-rb, mbpp-rb, or a problems parquet / JSONL (as "
+                                                     "`prompts` writes: name, prompt, tests, stop_tokens)")
+    se.add_argument("--data-dir", default="data/multipl-e")
+    se.add_argument("--out", required=True, help="completions JSONL for `passk` (refused if it exists); the run's "
+                                                 "summary goes to <out>.meta.json")
+    se.add_argument("--trace", help="write every round and candidate here, one JSON line per problem")
+    se.add_argument("--candidates", type=int, default=20, help="K: windows per round (default 20)")
+    se.add_argument("--keep", type=int, default=4, help="B: alive candidates continued in the next round (default 4)")
+    se.add_argument("--rounds", type=int, default=3, help="R: rounds at most (default 3); budget K x R windows")
+    se.add_argument("--samples", type=int, default=20, help="S: completions written per problem (default 20)")
+    se.add_argument("--keep-rule", default="fewest-unclosed", choices=["fewest-unclosed", "random"],
+                    help="which alive candidates are kept: fewest unclosed constructs first, or a seeded shuffle")
+    se.add_argument("--no-restart", action="store_true",
+                    help="stop when a round has no alive candidate (default: the next round samples from the "
+                         "prompt again, so the budget is spent)")
+    se.add_argument("--limit", type=int, help="only the first N problems")
+    se.add_argument("--seed", type=int, default=7)
+    se.add_argument("--temperature", type=float, help="default: the export's generation.temperature; 0 = greedy")
+    se.add_argument("--top-k", type=int)
+    se.add_argument("--top-p", type=float)
+    se.add_argument("--batch-size", type=int, help="windows per model call (default: a whole round)")
+    se.add_argument("--device", default="auto")
+    se.add_argument("--precision", default="fp32", choices=["fp32", "bf16"], help="bf16 is used on CUDA only")
+    se.add_argument("--ruby", default="ruby", help="Ruby >= 3.4 (Prism)")
+
+    show = sub.add_parser("search-show", help="one problem's search from a `search --trace` file: every round's "
+                                              "input, every candidate's raw window, cut, verdict and Prism errors")
+    show.add_argument("trace", help="trace JSONL written by `search --trace` (or `search-link`)")
+    show.add_argument("name", help="problem name, e.g. HumanEval_0_has_close_elements")
+    show.add_argument("--width", type=int, default=0, help="cut text lines at this many characters (0: whole)")
+    show.add_argument("--compact", action="store_true", help="one line per candidate, no texts")
+    show.set_defaults(out=None)
+
+    link = sub.add_parser("search-link", help="a `search --trace` file with each final completion's test result "
+                                              "(`passk --results`) added")
+    link.add_argument("--trace", required=True, help="trace JSONL written by `search --trace`")
+    link.add_argument("--results", required=True, help="`passk --results` JSONL of the search's completions")
+    link.add_argument("--completions", required=True,
+                      help="the search's completions JSONL (`search --out`), checked against the trace's texts")
+    link.add_argument("--out", required=True, help="trace JSONL to write (refused if it exists)")
     return parser
 
 
@@ -431,6 +476,121 @@ def _repair_loop(args, model=None) -> dict:
     shown = {key: value for key, value in summary.items() if key != "windows_by_problem"}
     print(json.dumps(shown), flush=True)
     return summary
+def _search(args) -> None:
+    """`search`: completions JSONL and trace (each written to a partial file as each problem finishes, renamed when
+    every problem is done), then the summary to stdout and <out>.meta.json. Settings, outputs and every prompt are
+    checked before anything is generated."""
+    import resource
+    import secrets
+    import statistics
+
+    from ncm_train.ruby_eval import passk, search, syntax
+
+    out = Path(args.out)
+    meta = out.with_name(out.name + ".meta.json")
+    run_id = f"{os.getpid()}-{secrets.token_hex(3)}"
+    partial = out.with_name(f"{out.name}.{run_id}.partial")
+    trace_path = Path(args.trace) if args.trace else None
+    trace_partial = trace_path.with_name(f"{trace_path.name}.{run_id}.partial") if trace_path else None
+    parser = None
+    try:
+        settings = search.Settings(args.candidates, args.keep, args.rounds, args.samples, args.keep_rule,
+                                   not args.no_restart)
+        for path in (out, meta, trace_path):
+            if path is not None and path.exists():
+                raise FileExistsError(f"Output already exists: {path}")
+        if trace_path is not None:
+            folder = trace_path.absolute().parent
+            if not folder.is_dir():
+                raise FileNotFoundError(f"--trace {trace_path}: no directory {folder}")
+            if not os.access(folder, os.W_OK):
+                raise PermissionError(f"--trace {trace_path}: {folder} is not writable")
+        if args.batch_size is not None and args.batch_size < 1:
+            raise ValueError("--batch-size must be at least 1")
+        problems = list(passk.load_problems(args.dataset, args.data_dir).values())
+        if args.limit is not None:
+            problems = problems[: max(0, args.limit)]
+        if not problems:
+            raise ValueError("no problems")
+        parser = syntax.PrismParser(args.ruby)
+        model, provenance = search.load_model(args.checkpoint_dir, args.device, args.precision, args.temperature,
+                                              args.top_k, args.top_p, args.batch_size)
+        # encodes and checks every prompt now: an empty one fails before anything is generated or written
+        results = search.search(model, problems, settings, parser.parse, args.seed)
+    except (OSError, KeyError, ValueError, syntax.PrismError) as error:
+        if parser is not None:
+            parser.close()
+        raise _fail("search", error) from error
+    started = time.monotonic()
+    records = []
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with partial.open("x", encoding="utf-8") as stream, \
+                (trace_partial.open("x", encoding="utf-8") if trace_partial else open(os.devnull, "w")) as traces:
+            for number, result in enumerate(results, 1):
+                record = result["record"]
+                records.append(record)
+                stream.write(json.dumps(record) + "\n")
+                stream.flush()
+                traces.write(json.dumps(result["trace"]) + "\n")
+                traces.flush()
+                sources = record["final_sources"]
+                _log(f"search: {number}/{len(problems)} {record['name']}: {record['windows']} windows, "
+                     f"{record['done_found']} done; final {sources['done']} done, {sources['alive']} alive, "
+                     f"{sources['dead']} dead")
+        for path, done in ((out, partial), (trace_path, trace_partial)):
+            if path is not None and path.exists():
+                raise FileExistsError(f"{path} appeared while running; the output is in {done}")
+        partial.rename(out)
+        if trace_path is not None:
+            trace_partial.rename(trace_path)
+    except (OSError, ValueError, syntax.PrismError) as error:
+        raise _fail("search", f"{error} (partial output: {partial}"
+                              f"{', ' + str(trace_partial) if trace_partial else ''})") from error
+    finally:
+        parser.close()
+    windows = [r["windows"] for r in records]
+    totals = {key: sum(r["final_sources"][key] for r in records) for key in ("done", "alive", "dead")}
+    summary = {
+        "method": "syntax-guided search", "problems": len(records), "dataset": str(args.dataset),
+        "candidates": settings.candidates, "keep": settings.keep, "rounds": settings.rounds,
+        "samples": settings.samples, "keep_rule": settings.keep_rule, "restart": settings.restart,
+        "seed": args.seed,
+        "budget_windows_per_problem": settings.budget,
+        "windows_per_problem": {"mean": statistics.fmean(windows), "min": min(windows), "max": max(windows),
+                                "total": sum(windows)},
+        "final_sources": totals,
+        "problems_with_a_done_candidate": sum(r["done_found"] > 0 for r in records),
+        "whitespace_mismatch_samples": sum(r["whitespace_mismatch"] for r in records),
+        **provenance, "out": str(out), "trace": str(trace_path) if trace_path else None,
+        "seconds": round(time.monotonic() - started, 1),
+        "peak_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1 << 20 if sys.platform ==
+                                                                                    "darwin" else 1 << 10), 1),
+    }
+    try:
+        with meta.open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(summary, indent=2) + "\n")
+    except OSError as error:
+        print(json.dumps(summary, indent=2), flush=True)
+        raise _fail("search", f"the completions are in {out}, but the summary could not be written: {error}") \
+            from error
+    print(json.dumps(summary, indent=2), flush=True)
+
+
+def _search_link(args) -> None:
+    from ncm_train.ruby_eval import passk, search
+
+    try:
+        if Path(args.out).exists():
+            raise FileExistsError(f"Output already exists: {args.out}")
+        traces = search.read_jsonl(args.trace)
+        linked = search.link_results(traces, search.read_jsonl(args.results), passk.load_completions(args.completions))
+        with open(args.out, "x", encoding="utf-8") as stream:
+            for trace in traces:
+                stream.write(json.dumps(trace) + "\n")
+    except (OSError, ValueError, KeyError) as error:
+        raise _fail("search-link", error) from error
+    _log(f"search-link: {linked} test results -> {args.out}")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -453,5 +613,17 @@ def run(args: argparse.Namespace) -> None:
         _prompts(args)
     elif command == "repair-loop":
         _repair_loop(args)
+    elif command == "search":
+        _search(args)
+    elif command == "search-show":
+        from ncm_train.ruby_eval import search
+
+        try:
+            trace = search.read_trace(args.trace, args.name)
+        except (OSError, ValueError) as error:
+            raise _fail(command, error) from error
+        print(search.render_tree(trace, args.width or None, full=not args.compact))
+    elif command == "search-link":
+        _search_link(args)
     else:
         _passk(args)

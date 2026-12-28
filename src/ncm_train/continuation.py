@@ -148,7 +148,7 @@ def smallest_codebook(model) -> int:
     return min(sizes)
 
 
-def _set_sampling(runtime, temperature: float | None, top_k: int | None, top_p: float | None) -> dict:
+def set_sampling(runtime, temperature: float | None, top_k: int | None, top_p: float | None) -> dict:
     """Override the export's sampling settings where given; returns the settings in use."""
     if temperature is not None and not temperature >= 0:
         raise ValueError(f"temperature must be >= 0 (0 = greedy), got {temperature}")
@@ -162,6 +162,9 @@ def _set_sampling(runtime, temperature: float | None, top_k: int | None, top_p: 
         if value is not None:
             runtime.sampling[name] = value
     return {key: runtime.sampling[key] for key in ("temperature", "top_k", "top_p")}
+
+
+_set_sampling = set_sampling  # the old name
 
 
 @torch.no_grad()
@@ -205,7 +208,7 @@ def continue_prompt(runtime, text: str, samples: int = 1, windows: int = 1, seed
     to the export's `generation` block; temperature 0 is greedy. `batch_size`: samples drawn at a time (None = all
     at once). An empty prompt (no tokens) is refused before any sampling."""
     length = int(runtime.config.model.prefix_len)
-    sampling = _set_sampling(runtime, temperature, top_k, top_p)
+    sampling = set_sampling(runtime, temperature, top_k, top_p)
     ids = runtime.tokenizer.pre_tokenizer.encode(text)
     if not ids:  # as `continue_prompts` refuses an empty prompt of a --prompts-jsonl file
         raise ValueError("prompt is empty")
@@ -329,7 +332,7 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
     (`fit_prompt`); with `comments` each record also holds `prompt_fit` (the default, `tokens`, writes the records of
     before, unchanged)."""
     length = int(runtime.config.model.prefix_len)
-    _set_sampling(runtime, temperature, top_k, top_p)
+    set_sampling(runtime, temperature, top_k, top_p)
     encoded = []
     for item in prompts:
         text, suffix = split_trailing_whitespace(item["prompt"])

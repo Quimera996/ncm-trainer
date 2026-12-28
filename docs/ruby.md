@@ -164,6 +164,49 @@ uv run ncm-train ruby-eval passk --dataset humaneval-rb.jsonl --completions comp
   limits. Not a sandbox: use a container or VM.
 - `mbpp-rb` works the same. Ours, both benchmarks: [README](../README.md#ruby).
 
+### Syntax-guided search
+
+The model writes a window, Prism checks it, the unfinished ones go back in as the prompt. Same output format
+as `continue`, so `passk` reads it.
+
+```sh
+uv run ncm-train ruby-eval search --checkpoint-dir artifacts/ruby-continuation --dataset humaneval-rb.jsonl \
+  --out search.jsonl --trace trace.jsonl --seed 0
+uv run ncm-train ruby-eval passk --dataset humaneval-rb.jsonl --completions search.jsonl --ks 1,10 \
+  --results results.jsonl
+uv run ncm-train ruby-eval search-link --trace trace.jsonl --results results.jsonl --completions search.jsonl \
+  --out trace-tested.jsonl
+uv run ncm-train ruby-eval search-show trace-tested.jsonl HumanEval_0_has_close_elements
+```
+
+Per problem:
+
+1. Round 1: K windows (`--candidates`, 20) from the prompt.
+2. Each candidate (all its windows so far) is cut at the stop tokens, then `prompt + candidate` is parsed.
+   Head or other errors the prompt alone has do not count.
+
+   | Verdict | When |
+   | --- | --- |
+   | done | No new error, nothing left open: the function is closed. |
+   | alive | Only tail errors (a missing `end`, `)`, ...), and the model can go on. |
+   | dead | A new head or other error. Or still open, but cut by a stop token or the end token. |
+
+3. Up to B alive ones (`--keep`, 4) go on: fewest unclosed constructs first (`--keep-rule random`: a seeded
+   shuffle). The next round spends K windows again, split over them. A round with nothing alive restarts
+   from the prompt (`--no-restart`: stop). At most R rounds (`--rounds`, 3). Stops early once S are done.
+4. Exactly S completions out (`--samples`, 20): done ones first, then alive (deepest, fewest unclosed,
+   longest), then dead (fewest new errors). Fewer than S candidates: repeated.
+
+- Budget: at most K x R windows per problem, like `continue --samples 20 --windows 3`. Each output line has
+  `windows`, the windows really written; `<out>.meta.json` sums them.
+- The S completions share windows, and repeated ones are the same sample twice: not independent samples.
+- Completions are written already cut at the stop tokens. `passk --no-truncate` cuts nothing more here, but
+  does for `continue`'s output: compare the two with the default (cut) only.
+- `--trace`: one JSON line per problem. Every round's model input (text and token ids), every candidate's raw
+  window (text and token ids), its cut, all Prism errors (class, line, column, already in the prompt or not),
+  kept or dropped and why, the final S with a sha256 of each. `search-link` adds each final completion's test
+  status; it checks the results and the completions file match the trace. `search-show` prints it all (`--compact`: one
+  line per candidate).
 ## M2.1: fine-tune on chosen pairs
 
 The continuation model, fine-tuned on prompt -> target pairs you give it: function completion, repair of a
