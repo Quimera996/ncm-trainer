@@ -1,7 +1,9 @@
 """The packed output: one folder per (split, stream, pass), e.g. `<out>/train/code/pass-0/`.
 
 * `part-NNNNN.tokens.bin.zst`: uint16, `sequences x length` tokens, sequences back to back;
-* `part-NNNNN.prev.npy`: uint16 per sequence, r_0 (the real token before the sequence; EOS at a true start);
+* `part-NNNNN.prev.npy`: uint16 per sequence, r_0 (the real token before the sequence). When the sequence starts a
+  repo / document, r_0 is that doc's separator EOS and the tokens begin with its first real token (header or text):
+  every doc sees exactly one EOS before it, at a sequence start as in mid-sequence;
 * `part-NNNNN.segments.npy`: int64 [n, 4] rows (sequence in the part, start, doc id, prev): where each doc run
   starts, and the real token before the run (EOS at a doc start; for a capped run, the token before it in its repo);
 * `docs.parquet`: one row per doc id (kind, group, primary language, tokens, files);
@@ -12,8 +14,8 @@
   manifest with the same fingerprint is skipped.
 
 The training layout reads it back with `PackedPass`: per sequence its tokens, r_0 and per-token doc ids; `pieces`
-cuts an 8k sequence into 2k pieces (r_0 of a piece is the real token before it), and `raw_stream` gives the shifted
-raw stream r_p = t_{p-1} with its doc ids (doc(r_0) = doc(t_0))."""
+cuts an 8k sequence into 2k pieces (same rules; see its docstring), and `raw_stream` gives the shifted raw stream
+r_p = t_{p-1} with its doc ids (doc(r_0) = doc(t_0), except a 2k piece at a true doc start)."""
 
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ import numpy as np
 from ncm_train.m3data.packer import PackedSequence, doc_ids_from_segments
 from ncm_train.m3data.zstd import compress_file, decompress_bytes
 
-PACKED_FORMAT_VERSION = 2
+PACKED_FORMAT_VERSION = 3
 
 
 class PackedError(RuntimeError):
@@ -199,12 +201,21 @@ class Sequence:
     doc_ids: np.ndarray  # int64 [L]
     seg_starts: np.ndarray | None = None  # where each doc run starts
     seg_prevs: np.ndarray | None = None  # the real token before each run (EOS at a doc start)
+    prev_doc: int | None = None  # the doc r_0 belongs to (None: the first token's doc)
 
 
 def pieces(sequence: Sequence, length: int, eos: int = 0) -> list[Sequence]:
-    """Cut a sequence into consecutive pieces of `length` tokens. r_0 of a piece follows the same rule as the r_0 of a
-    packed sequence: inside a doc run, the real token before it; at the start of a run, the run's own prev (EOS at a
-    doc start, the real token before a capped run in its repo). Without run prevs, a run start gets EOS."""
+    """Cut a sequence into consecutive pieces of `length` tokens, keeping the rule "every doc sees exactly one EOS
+    before its first real token" and the r_0 rule of a packed sequence:
+
+    * inside a doc run: r_0 is the real token before the piece, in that doc;
+    * at the start of a run that is not a true doc start (a capped run): r_0 is the run's own prev, in that doc;
+    * at a true doc start (the run's first token is its separator EOS): the piece keeps the separator as its first
+      token, and r_0 (the previous doc's last token, EOS) belongs to the previous doc, which the doc mask hides; so the
+      doc sees one EOS, as it does mid-sequence. (A packed 8k sequence instead folds the separator into r_0: a 2k piece
+      cannot drop a token and keep its length.)
+
+    Without run prevs (seg_starts / seg_prevs), a run start is taken as a true doc start."""
     total = len(sequence.tokens)
     if total % length:
         raise ValueError(f"{total} tokens do not cut into pieces of {length}")
@@ -214,20 +225,26 @@ def pieces(sequence: Sequence, length: int, eos: int = 0) -> list[Sequence]:
                             strict=True))
     out = []
     for start in range(0, total, length):
+        doc_ids = sequence.doc_ids[start : start + length]
+        prev_doc = None
         if start == 0:
-            prev = sequence.prev
+            prev, prev_doc = sequence.prev, sequence.prev_doc
         elif sequence.doc_ids[start - 1] != sequence.doc_ids[start]:
             prev = int(run_prev.get(start, eos))
+            if prev == eos and sequence.tokens[start] == eos:  # a true doc start: r_0 stays with the previous doc
+                prev_doc = int(sequence.doc_ids[start - 1])
         else:
             prev = int(sequence.tokens[start - 1])
-        out.append(Sequence(sequence.tokens[start : start + length], prev, sequence.doc_ids[start : start + length]))
+        out.append(Sequence(sequence.tokens[start : start + length], prev, doc_ids, prev_doc=prev_doc))
     return out
 
 
 def raw_stream(sequence: Sequence) -> tuple[np.ndarray, np.ndarray]:
-    """r_p = t_{p-1} (r_0 = the sequence's prev) and doc(r_p) = doc(t_{p-1}) (doc(r_0) = doc(t_0))."""
+    """r_p = t_{p-1} (r_0 = the sequence's prev) and doc(r_p) = doc(t_{p-1}); doc(r_0) = prev_doc, by default the first
+    token's doc."""
     raw = np.concatenate([[sequence.prev], sequence.tokens[:-1]]).astype(np.uint16)
-    docs = np.concatenate([sequence.doc_ids[:1], sequence.doc_ids[:-1]])
+    first = sequence.doc_ids[:1] if sequence.prev_doc is None else np.asarray([sequence.prev_doc], np.int64)
+    docs = np.concatenate([first, sequence.doc_ids[:-1]])
     return raw, docs
 
 

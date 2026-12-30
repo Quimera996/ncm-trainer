@@ -413,14 +413,22 @@ def summarize(records: list[dict], samples: int, max_repairs: int) -> dict:
 
 class RuntimeModel:
     """`Model` over an exported continuation model (`continuation.load_runtime`): prompts padded at the end and
-    masked, one window each, as `ncm-train continue` samples (torch's global generator: the caller seeds it)."""
+    masked, one window each, as `ncm-train continue` samples (torch's global generator: the caller seeds it).
+
+    An ncm-repo export: `window` is its context (every prompt is read whole up to it, never padded) and each prompt
+    starts with the runtime's prompt head (`file_start`: one EOS for file, as `continue --prompts-jsonl`)."""
 
     def __init__(self, runtime):
+        from ncm_train.continuation import prompt_capacity
+        from ncm_train.repo_runtime import is_repo_runtime
+
         self.runtime = runtime
-        self.window = int(runtime.config.model.prefix_len)
+        self.repo = is_repo_runtime(runtime)
+        self.window = prompt_capacity(runtime)
 
     def encode(self, text: str) -> list[int]:
-        return list(self.runtime.tokenizer.pre_tokenizer.encode(text))
+        ids = list(self.runtime.tokenizer.pre_tokenizer.encode(text))
+        return self.runtime.prompt_head() + ids if self.repo and ids else ids
 
     def decode(self, ids: list[int]) -> str:
         return self.runtime.decode(ids)
@@ -431,6 +439,8 @@ class RuntimeModel:
         from ncm_train.continuation import prompt_window, require_prompt_pad
 
         runtime = self.runtime
+        if self.repo:
+            return runtime.generate_rows([list(ids) for ids in prompts], windows=1)
         rows = []
         for ids in prompts:
             require_prompt_pad(runtime, ids, self.window)

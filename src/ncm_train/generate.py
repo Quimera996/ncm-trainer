@@ -228,7 +228,13 @@ def generate(checkpoint_dir: str | Path, *, config: str | Path | None = None, sa
     from ncm_train.conditioning import is_continuation_model
 
     level_temperatures = dict(level_temperatures or {})
+    from omegaconf import OmegaConf
+
     checkpoint_dir = Path(checkpoint_dir).expanduser().resolve()
+    export_config = checkpoint_dir / "config.yaml"
+    if export_config.is_file() and (OmegaConf.load(export_config).get("model") or {}).get("arch") == "ncm-repo":
+        raise ValueError(f"{checkpoint_dir} holds an ncm-repo (M3) model, which needs a prompt and our own runtime: "
+                         f"use `ncm-train continue --checkpoint-dir {checkpoint_dir} --prompt ...`")
     config_path = Path(config).expanduser() if config else checkpoint_dir / GENERATION_FILE
     if not config_path.is_file():
         raise FileNotFoundError(

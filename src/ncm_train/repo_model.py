@@ -1,5 +1,5 @@
 """The M3 generator `ncm-repo`: one transformer over a token-causal raw stream plus the code blocks of every window of
-the sequence (design: research/m3-trainer-design.md in ncm-m2-internal, sections 2 and 5). Layout, mask and positions:
+the sequence (design: the M3 design notes, sections 2 and 5). Layout, mask and positions:
 `ncm_train.repo_layout`.
 
 The model is assembled from parts that upstream's own constructor builds (HazyResearch/ncm, `NextConceptTransformer`,

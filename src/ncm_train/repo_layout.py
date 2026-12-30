@@ -1,5 +1,5 @@
-"""The sequence layout, attention mask and positions of the M3 generator `ncm-repo` (design:
-research/m3-trainer-design.md in ncm-m2-internal, section 2, option D).
+"""The sequence layout, attention mask and positions of the M3 generator `ncm-repo` (design: the M3 design notes,
+section 2, option D).
 
 A sequence is a token-causal raw stream followed by the code blocks of its windows:
 
