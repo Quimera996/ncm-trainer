@@ -163,7 +163,7 @@ def raise_recompile_limits(limit: int) -> None:
         setattr(dynamo_config, name, max(int(getattr(dynamo_config, name)), int(limit)))
 
 
-def compile_model(model: torch.nn.Module, config: DictConfig):
+def compile_model(model: torch.nn.Module, config: DictConfig, dynamic: bool | None = None):
     """`torch.compile(model, mode=train.compile_mode)` after raising the recompile limits to
     `train.compile_cache_limit`.
 
@@ -180,7 +180,7 @@ def compile_model(model: torch.nn.Module, config: DictConfig):
     --check-grads` on the GPU is there to justify."""
     raise_recompile_limits(int(config.train.compile_cache_limit))
     mode = str(config.train.compile_mode)
-    compiled = torch.compile(model, mode=mode)
+    compiled = torch.compile(model, mode=mode, **({} if dynamic is None else {"dynamic": dynamic}))
     if mode not in CUDA_GRAPH_COMPILE_MODES:  # on CUDA; inductor records no CUDA graph elsewhere
         return compiled
 
@@ -206,6 +206,8 @@ class Trainer:
     # whether `forward_model` returns the input of the heads rather than the logits (the generator's chunked loss);
     # set when the training module is made, False inside `eager_reference`
     loss_from_hidden: bool = False
+    # torch.compile's `dynamic` (None: torch's default, shapes made dynamic after a change of shape)
+    compile_dynamic: bool | None = None
 
     def __init__(self, config: DictConfig, resume: bool = False, evaluate_only: bool = False):
         """`evaluate_only` builds the model for `evaluate_checkpoint`: no checkpoint is restored, no
@@ -220,7 +222,7 @@ class Trainer:
         use_upstream(config.upstream.path)
         self.upstream = upstream_record()  # the checkout and commit this session trains with
         # checked before a process group starts: every process stops with this error, none waits for another
-        self.accumulation = accumulation_steps(config, distributed.planned_processes().world_size)
+        self.accumulation = self.initial_accumulation(distributed.planned_processes().world_size)
         self.processes, self.device = distributed.setup(str(config.device))
         if self.processes.enabled and self.processes.is_main and self.device.type == "cpu":
             print(f"[{self.stage}] {self.processes.world_size} CPU processes share one random stream: their dropout "
@@ -262,7 +264,7 @@ class Trainer:
             self.forward_model = self.model
             return
         module = self.training_module()
-        self.forward_model = compile_model(module, config) if config.train.compile else module
+        self.forward_model = compile_model(module, config, self.compile_dynamic) if config.train.compile else module
         if existing is not None:
             self._restore(existing)
         else:
@@ -277,6 +279,50 @@ class Trainer:
             distributed.broadcast_module(self.model)
 
     # --- what a stage provides -------------------------------------------------------------------
+
+    def initial_accumulation(self, world_size: int) -> int:
+        """Micro-batches per update (checked before the process group starts): `train.global_batch_size` over
+        `train.batch_size` x processes. A stage whose batch changes during the run (the ncm-repo phases) checks every
+        setting here and returns the first one's."""
+        return accumulation_steps(self.config, world_size)
+
+    def batch_plan(self, step: int) -> tuple[int, int]:
+        """(physical batch per process, micro-batches) of update `step`: the config's, the same for every update."""
+        del step
+        return int(self.config.train.batch_size), self.accumulation
+
+    def update_units(self, step: int) -> tuple[float, float]:
+        """(windows, positions) one update trains, for the logged rates (`windows_per_s`, `<positions>_per_s`)."""
+        del step
+        windows = float(self.config.train.global_batch_size)
+        return windows, windows * self.positions_per_window
+
+    def checkpoint_due(self, step: int) -> bool:
+        """A checkpoint the stage wants after update `step` (`self.step` already counts it) besides the config's."""
+        del step
+        return False
+
+    def evaluation_due(self, step: int) -> bool:
+        """An evaluation the stage wants after update `step` besides `eval.every_steps` (0 turns both off)."""
+        del step
+        return False
+
+    def stop_session(self) -> str | None:
+        """After the update's checkpoint and evaluation: a reason to end this session here (a checkpoint of this
+        update was written when `checkpoint_due` said so), or None to go on."""
+        return None
+
+    def parameter_groups(self) -> list[dict]:
+        """The optimizer's parameter groups, each with its `weight_decay`: all trainable parameters
+        (`train.optimizer.decay_1d`), or matrices decayed and 1-D parameters not."""
+        options = self.config.train.optimizer
+        trainable = [p for p in self.model.parameters() if p.requires_grad]
+        if options.decay_1d:
+            return [{"params": trainable, "weight_decay": float(options.weight_decay)}]
+        return [
+            {"params": [p for p in trainable if p.dim() >= 2], "weight_decay": float(options.weight_decay)},
+            {"params": [p for p in trainable if p.dim() < 2], "weight_decay": 0.0},
+        ]
 
     def build(self) -> None:
         """Create `self.model` (on `self.device`), `self.train_windows`, `self.valid_windows`,
@@ -358,20 +404,12 @@ class Trainer:
     # --- optimizer ---------------------------------------------------------------------------------
 
     def _group_weight_decays(self) -> list[float]:
-        """Weight decay of each parameter group: all parameters, or matrices and then 1-D parameters."""
-        options = self.config.train.optimizer
-        return [float(options.weight_decay)] if options.decay_1d else [float(options.weight_decay), 0.0]
+        """Weight decay of each parameter group, as `parameter_groups` made them (the config's values)."""
+        return list(self._weight_decays)
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
-        options = self.config.train.optimizer
-        trainable = [p for p in self.model.parameters() if p.requires_grad]
-        if options.decay_1d:
-            groups = [{"params": trainable}]
-        else:
-            groups = [
-                {"params": [p for p in trainable if p.dim() >= 2]},
-                {"params": [p for p in trainable if p.dim() < 2]},
-            ]
+        groups = self.parameter_groups()
+        self._weight_decays = [float(group.pop("weight_decay")) for group in groups]
         optimizer = torch.optim.AdamW(groups, lr=float(self.config.train.lr.peak))
         self._apply_optimizer_config(optimizer)
         return optimizer
@@ -497,7 +535,9 @@ class Trainer:
                 print(f"[resume]   {key}: {old!r} -> {new!r}", flush=True)
         old_batch = (checkpoint["config"].get("train") or {}).get("batch_size")
         old_processes = int(checkpoint.get("world_size", 1))
-        batch, processes = int(self.config.train.batch_size), self.processes.world_size
+        batch, processes = self.batch_plan(int(checkpoint["step"]))[0], self.processes.world_size
+        if "batch_size" not in self.config.train:  # the batch is set per phase (ncm-repo): only the processes
+            old_batch = None
         if old_batch is not None and old_batch * old_processes != batch * processes and self.draws_per_update:
             print(f"[resume] train.batch_size {old_batch} x {old_processes} process(es) -> {batch} x {processes}: the "
                   f"global batch, the schedule and the windows of every update stay the same (drawn per update and "
@@ -555,7 +595,7 @@ class Trainer:
         when it ends."""
         if self.prefetches_windows and self.config.train.get("prefetch_batches", False):
             self._prefetcher = BatchPrefetcher(self.host_batch, self.device, self.accumulation,
-                                               int(self.config.train.max_steps))
+                                               int(self.config.train.max_steps), self.batch_plan)
         try:
             with self.training_settings():
                 return self._fit()
@@ -567,7 +607,6 @@ class Trainer:
     def _fit(self) -> dict:
         config = self.config
         max_steps = int(config.train.max_steps)
-        batch_size = int(config.train.batch_size)
         seed = int(config.seed)
         log_every = int(config.log.every_steps)
         eval_every = int(config.eval.every_steps)
@@ -580,14 +619,17 @@ class Trainer:
             or self.config.train.get("deadline_unix") is not None
 
         split = f" x {processes.world_size} processes" if processes.enabled else ""
+        batch_size, accumulation = self.batch_plan(self.step)
         print(
             f"[{self.stage}] device {self.device}, precision {self.precision.name}, "
-            f"batch {batch_size}{split} x {self.accumulation} = {int(config.train.global_batch_size)}, "
+            f"batch {batch_size}{split} x {accumulation} = {batch_size * processes.world_size * accumulation}, "
             f"steps {self.step} -> {max_steps}, {len(self.train_windows):,} training windows",
             flush=True,
         )
         self._session_start = last_save = interval_start = time.perf_counter()
         interval_steps, clipped_updates, sums = 0, 0, {}
+        interval_windows = interval_positions = 0.0
+        stop_reason = None
         first_loss = last_loss = None
         stopped_by_time_limit = False
         self.model.train()
@@ -601,12 +643,13 @@ class Trainer:
             distributed.seed_process_device(seed, step, processes, self.device)
             self.optimizer.zero_grad(set_to_none=True)
             micro_losses = []
-            for micro in range(self.accumulation):
+            batch_size, accumulation = self.batch_plan(step)
+            for micro in range(accumulation):
                 loss, parts = self.micro_batch_loss(self.train_batch(step, micro, batch_size), step, micro)
-                self.scaler.scale(loss / self.accumulation).backward()
+                self.scaler.scale(loss / accumulation).backward()
                 micro_losses.append(loss.detach().float())
                 for name, value in {"loss": loss, **parts}.items():
-                    sums[name] = sums.get(name, 0.0) + value.detach().float() / self.accumulation
+                    sums[name] = sums.get(name, 0.0) + value.detach().float() / accumulation
             if processes.enabled:
                 # the mean gradient over the processes, once per update: the single process's gradient
                 distributed.all_reduce_gradients(trainable, processes.world_size)
@@ -624,6 +667,9 @@ class Trainer:
             self.step += 1
             self.after_update()
             interval_steps += 1
+            units = self.update_units(step)
+            interval_windows += units[0]
+            interval_positions += units[1]
             done = self.step == max_steps
 
             if log_every > 0 and (self.step == 1 or self.step % log_every == 0 or done):
@@ -634,7 +680,7 @@ class Trainer:
                 means = {name: (total / interval_steps).tolist() for name, total in sums.items()}
                 means["grad_norm"] = None if gradient is None else float(gradient / clipped_updates)
                 seconds = time.perf_counter() - interval_start
-                windows_per_s = interval_steps * int(config.train.global_batch_size) / seconds
+                windows_per_s = interval_windows / seconds
                 record = {
                     "event": "train",
                     "step": self.step,
@@ -642,7 +688,7 @@ class Trainer:
                     "lr": lr,
                     "steps_per_s": interval_steps / seconds,
                     "windows_per_s": windows_per_s,
-                    f"{self.positions_name}_per_s": windows_per_s * self.positions_per_window,
+                    f"{self.positions_name}_per_s": interval_positions / seconds,
                     "elapsed_s": self._elapsed(),
                     "skipped_updates": self.skipped_updates,
                 }
@@ -651,8 +697,10 @@ class Trainer:
                 first_loss = means["loss"] if first_loss is None else first_loss
                 last_loss = means["loss"]
                 interval_start, interval_steps, clipped_updates, sums = time.perf_counter(), 0, 0, {}
+                interval_windows = interval_positions = 0.0
             elif log_every <= 0:
                 interval_steps, clipped_updates, sums = 0, 0, {}  # logging is off: keep nothing
+                interval_windows = interval_positions = 0.0
 
             # Save before evaluating: an evaluation that fails (out of memory, say) must not cost
             # the checkpoint that is due on this update.
@@ -662,20 +710,25 @@ class Trainer:
             due_by_time = save_seconds > 0 and now - last_save >= save_seconds
             if processes.enabled and timed:  # process 0's clock decides for all
                 over_time, due_by_time = distributed.broadcast_flags([over_time, due_by_time], self.device)
-            due = (save_every > 0 and self.step % save_every == 0) or due_by_time
+            due = (save_every > 0 and self.step % save_every == 0) or due_by_time or self.checkpoint_due(self.step)
             if due or done or over_time:
                 path = self.save_checkpoint()
                 print(f"[{self.stage}] checkpoint {path}", flush=True)
                 last_save = time.perf_counter()
                 interval_start += last_save - now
 
-            if eval_every > 0 and (self.step % eval_every == 0 or done):
+            if eval_every > 0 and (self.step % eval_every == 0 or done or self.evaluation_due(self.step)):
                 pause = time.perf_counter()
                 if processes.is_main:  # on the whole validation set, as one process; the others wait
                     self.evaluate_and_log()
                 distributed.barrier(processes)
                 self.model.train()
                 interval_start += time.perf_counter() - pause
+
+            stop_reason = None if done else self.stop_session()
+            if stop_reason is not None:
+                print(f"[{self.stage}] {stop_reason}", flush=True)
+                break
 
             if over_time and not done:
                 stopped_by_time_limit = True
@@ -689,6 +742,7 @@ class Trainer:
             "step": self.step,
             "finished": self.step >= max_steps,
             "stopped_by_time_limit": stopped_by_time_limit,
+            **({"stopped": stop_reason} if stop_reason is not None else {}),
             "first_logged_loss": first_loss,
             "last_logged_loss": last_loss,
         }

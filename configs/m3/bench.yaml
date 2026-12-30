@@ -1,0 +1,50 @@
+# First GPU test of the ncm-repo trainer (design section 7, "First GPU test", items 1, 2 and 5): speed and memory of
+# M3 and M3a at 2k and 8k, per micro-batch and checkpointing, eager vs compiled, FlexAttention vs the split fallback.
+#   ncm-train m3-bench --config configs/m3/bench.yaml [--variant NAME ...] [--check-grads] [--out bench.jsonl]
+# One trainer per variant in a scratch run directory (nothing saved), `bench.warmup_steps` untimed updates (the first
+# holds the compile and FlexAttention compile time), then `bench.steps` timed ones; see src/ncm_train/repo_benchmark.py.
+# A variant that runs out of memory is reported as such and the next one runs. Needs the packed data and the exported
+# 32k compressor (its weights do not change the speed: an untrained export of the 32k architecture will do).
+stage: generator
+task: ncm-repo-bench
+seed: 42
+device: auto
+run_dir: runs/m3-bench                # not used: every variant gets its own scratch directory
+model_file: model_m3.yaml
+tokenizer:
+  path: runs/m3-compressor/export/tokenizer.pt
+data:
+  train: [data/m3-packed/train]
+  valid: [data/m3-packed/validation]
+  verify: false                       # the loader's hashing is not what is measured
+train:
+  phases:                             # the phase every variant runs (its first); 4 micro-batches per update
+    - {name: bench, seq_len: 2048, steps: 1000, global_batch_size: 4, batch_size: 1, checkpointing: selective}
+  precision: bf16
+  compile: true
+  attention: flex
+  loss_chunk_windows: 8
+  lr: {peak: 2.5e-4, floor: 2.5e-5, warmup_steps: 10, shape: wsd}
+  optimizer: {weight_decay: 0.1}
+bench:
+  warmup_steps: 2
+  steps: 5
+  variants:
+    # M3, 2k: micro-batch 1 without checkpointing (decision 11: if it fits, ~-20 % of M3), selective, full, batch 2
+    - {name: m3-2k-b1-off, overrides: [train.phases.0.checkpointing=off]}
+    - {name: m3-2k-b1-selective, overrides: []}
+    - {name: m3-2k-b1-full, overrides: [train.phases.0.checkpointing=full]}
+    - {name: m3-2k-b2-selective, overrides: [train.phases.0.batch_size=2, train.phases.0.global_batch_size=8]}
+    - {name: m3-2k-b1-off-eager, overrides: [train.phases.0.checkpointing=off, train.compile=false]}
+    # M3, 8k: micro-batch 1, full checkpointing (the design's setting), selective (may not fit)
+    - {name: m3-8k-b1-full, overrides: [train.phases.0.seq_len=8192, train.phases.0.checkpointing=full]}
+    - {name: m3-8k-b1-selective, overrides: [train.phases.0.seq_len=8192]}
+    # the FlexAttention fallback (split: raw keys + own level, merged by log-sum-exp)
+    - {name: m3-2k-b1-split, overrides: [train.attention=split]}
+    - {name: m3-8k-b1-split-full, overrides: [train.attention=split, train.phases.0.seq_len=8192,
+                                               train.phases.0.checkpointing=full]}
+    # M3a (the pilot)
+    - {name: m3a-2k-b2-off, overrides: [model_file=model_m3a.yaml, train.phases.0.checkpointing=off,
+                                        train.phases.0.batch_size=2, train.phases.0.global_batch_size=8]}
+    - {name: m3a-8k-b1-full, overrides: [model_file=model_m3a.yaml, train.phases.0.seq_len=8192,
+                                         train.phases.0.checkpointing=full]}

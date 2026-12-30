@@ -155,6 +155,7 @@ def load_config(path: str | Path, overrides: list[str] | None = None, machine: s
     """Read `path`, apply the machine settings (see `machine_settings`), then the `key=value`
     overrides, fill in defaults and check the result. Overrides win over machine settings."""
     file_config = OmegaConf.load(path)
+    overrides, indexed = split_indexed_overrides(overrides)
     override_config = OmegaConf.from_dotlist(list(overrides)) if overrides else OmegaConf.create({})
     if machine is not None:
         stage = OmegaConf.merge(file_config, override_config).get("stage")
@@ -164,6 +165,11 @@ def load_config(path: str | Path, overrides: list[str] | None = None, machine: s
             OmegaConf.update(machine_config, key, value)
         file_config = OmegaConf.merge(file_config, machine_config)
     file_config = OmegaConf.merge(file_config, override_config)
+    apply_indexed_overrides(file_config, indexed)
+    if file_config.get("model_file"):  # an ncm-repo config: a relative model file is looked up beside the config first
+        from ncm_train.repo_config import resolve_model_file
+
+        resolve_model_file(file_config, Path(path).resolve().parent)
     try:
         return finalize_config(file_config)
     except ValueError as error:
@@ -171,6 +177,29 @@ def load_config(path: str | Path, overrides: list[str] | None = None, machine: s
             given = ", ".join(f"{key}={value}" for key, value in settings.items())
             raise ValueError(f"{error} (machine settings {machine_path(machine).stem}: {given})") from None
         raise
+
+
+def split_indexed_overrides(overrides) -> tuple[list[str], list[str]]:
+    """The `key=value` overrides without and with a list index in their key (e.g. `train.phases.1.batch_size=2`): a
+    dotlist makes a mapping of an index, which does not merge into a list, so those are applied one by one."""
+    plain, indexed = [], []
+    for item in overrides or []:
+        key = str(item).split("=", 1)[0]
+        (indexed if any(part.isdigit() for part in key.split(".")) else plain).append(item)
+    return plain, indexed
+
+
+def apply_indexed_overrides(config: DictConfig, indexed: list[str]) -> None:
+    """Set each `key=value` (value parsed as a dotlist parses it) into `config`, through list indices."""
+    for item in indexed:
+        if "=" not in item:
+            raise ValueError(f"an override must be key=value, got {item!r}")
+        key, _ = item.split("=", 1)
+        value = OmegaConf.from_dotlist([f"value{item[len(key):]}"]).value
+        try:
+            OmegaConf.update(config, key, value, force_add=True)
+        except Exception as error:  # an index past a list's end, a key into a scalar
+            raise ValueError(f"override {item}: {error}") from None
 
 
 # --- machine settings ----------------------------------------------------------------------------
@@ -319,6 +348,14 @@ def with_defaults(saved: dict, stage: str) -> dict:
     are."""
     if stage not in STAGES:
         raise ValueError(f"stage must be one of {STAGES}, got {stage!r}")
+    from ncm_train.repo_config import is_repo_saved, repo_defaults
+
+    if stage == "generator" and is_repo_saved(saved):  # ncm-repo configs: no keys from before them
+        config = OmegaConf.create(saved)
+        for key in NEUTRAL_KEYS:
+            if OmegaConf.select(config, key, default="__missing__") == "__missing__":
+                OmegaConf.update(config, key, OmegaConf.select(repo_defaults(), key), force_add=True)
+        return OmegaConf.to_container(config, resolve=True)
     config = OmegaConf.create(saved)
     defaults = stage_defaults(stage)
     fill = {**LEGACY_VALUES["shared"], **LEGACY_VALUES[stage],
@@ -333,6 +370,10 @@ def finalize_config(config) -> DictConfig:
     """Fill in defaults and check a config given as a dict or DictConfig."""
     config = config if isinstance(config, DictConfig) else OmegaConf.create(config)
     stage = config.get("stage")
+    from ncm_train.repo_config import finalize_repo_config, is_repo_config
+
+    if is_repo_config(config):  # model.arch ncm-repo (M3): its own keys (ncm_train/repo_config.py)
+        return finalize_repo_config(config)
     defaults = stage_defaults(stage)
     unknown = _unknown_keys(defaults, config)
     if unknown:

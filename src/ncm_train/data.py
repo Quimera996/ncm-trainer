@@ -701,9 +701,12 @@ class BatchPrefetcher:
     done. Off CUDA the copy is the one `train_batch` always made."""
 
     def __init__(self, load: Callable[[int, int, int], object], device: torch.device, accumulation: int,
-                 max_steps: int):
+                 max_steps: int, plan: Callable[[int], tuple[int, int]] | None = None):
+        """`plan(step)` -> (batch_size, accumulation) of update `step`, for a stage whose batch changes during the
+        run (the ncm-repo phases); without it every update has `accumulation` micro-batches of the same size."""
         self.load, self.device = load, device
         self.accumulation, self.max_steps = int(accumulation), int(max_steps)
+        self.plan = plan
         self.pinned = device.type == "cuda"
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ncm-prefetch")
         self.pending: tuple[tuple[int, int, int], Future] | None = None
@@ -722,7 +725,12 @@ class BatchPrefetcher:
                 pending[1].cancel()
             batch = self._prepare(*key)
         step, micro, batch_size = key
-        following = (step, micro + 1, batch_size) if micro + 1 < self.accumulation else (step + 1, 0, batch_size)
+        if self.plan is None:
+            following = (step, micro + 1, batch_size) if micro + 1 < self.accumulation else (step + 1, 0, batch_size)
+        elif micro + 1 < self.plan(step)[1]:
+            following = (step, micro + 1, batch_size)
+        else:
+            following = (step + 1, 0, self.plan(step + 1)[0] if step + 1 < self.max_steps else batch_size)
         if following[0] < self.max_steps:
             self.pending = (following, self.executor.submit(self._prepare, *following))
         return batch_to(batch, self.device, non_blocking=self.pinned)

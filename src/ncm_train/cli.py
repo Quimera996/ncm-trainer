@@ -1,5 +1,8 @@
 """Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark |
-continue | continue-eval | ruby-eval | m3-read | m3-pack`.
+m3-bench | continue | continue-eval | ruby-eval | m3-read | m3-pack`.
+
+`generator` with an ncm-repo config (`model.arch: ncm-repo` or a `model_file`, configs/m3/train_m3*.yaml) trains the
+M3 generator (ncm_train/repo_trainer.py).
 
 Training also runs as several processes on the GPUs of one machine:
 `torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`."""
@@ -205,6 +208,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_ruby_eval(commands)
 
+    bench = commands.add_parser("m3-bench", help="speed and memory of the ncm-repo (M3) trainer per variant "
+                                                 "(configs/m3/bench.yaml; ncm_train/repo_benchmark.py)")
+    bench.add_argument("--config", required=True, help="an ncm-repo training config with bench.variants")
+    bench.add_argument("--variant", action="append", dest="variants", help="run only this variant (repeatable)")
+    bench.add_argument("--warmup", type=int, help="untimed updates per variant (default: bench.warmup_steps)")
+    bench.add_argument("--steps", type=int, help="timed updates per variant (default: bench.steps)")
+    bench.add_argument("--check-grads", action="store_true",
+                       help="also compare one micro-batch's gradients with the eager reference per variant")
+    bench.add_argument("--run-dir", help="where the variants' run directories go (default: a temporary one)")
+    bench.add_argument("--out", help="append one JSON line per variant to this file")
+    bench.add_argument("overrides", nargs="*", help="config overrides applied to every variant")
+
     from ncm_train.m3data.cli import add_parser as add_m3data
 
     add_m3data(commands)
@@ -234,6 +249,21 @@ def main(argv: list[str] | None = None) -> None:
         shutdown()
 
 
+def _trainer_class(config):
+    """The trainer of a config: the tokenizer's, the generator's, or the ncm-repo (M3) generator's."""
+    if config.stage == "tokenizer":
+        from ncm_train.tokenizer_trainer import TokenizerTrainer
+
+        return TokenizerTrainer
+    if (config.get("model") or {}).get("arch") == "ncm-repo":
+        from ncm_train.repo_trainer import RepoTrainer
+
+        return RepoTrainer
+    from ncm_train.generator_trainer import GeneratorTrainer
+
+    return GeneratorTrainer
+
+
 def _run(args: argparse.Namespace) -> None:
     if args.command in ("tokenizer", "generator"):
         from ncm_train.config import load_config, machine_path, machine_settings
@@ -248,13 +278,10 @@ def _run(args: argparse.Namespace) -> None:
             print(f"[config] machine settings {machine_path(args.machine).stem}: {given}", flush=True)
         if config.stage != args.command:
             raise SystemExit(f"{args.config} is a {config.stage} config, not a {args.command} config")
-        if args.command == "tokenizer":
-            from ncm_train.tokenizer_trainer import TokenizerTrainer as TrainerClass
-        else:
-            from ncm_train.generator_trainer import GeneratorTrainer as TrainerClass
+        TrainerClass = _trainer_class(config)
         try:
             trainer = TrainerClass(config, resume=args.resume)
-        except (FileExistsError, FileNotFoundError, ValueError) as error:
+        except (FileExistsError, FileNotFoundError, ValueError, NotImplementedError) as error:
             raise SystemExit(f"ncm-train {args.command}: {error}") from error
         summary = trainer.fit()
         print(json.dumps(summary), flush=True)
@@ -265,10 +292,7 @@ def _run(args: argparse.Namespace) -> None:
             config = load_config(args.config, args.overrides, machine=args.machine)
         except ValueError as error:
             raise SystemExit(f"ncm-train evaluate: {error}") from error
-        if config.stage == "tokenizer":
-            from ncm_train.tokenizer_trainer import TokenizerTrainer as TrainerClass
-        else:
-            from ncm_train.generator_trainer import GeneratorTrainer as TrainerClass
+        TrainerClass = _trainer_class(config)
         try:
             result = TrainerClass(config, evaluate_only=True).evaluate_checkpoint(args.step, args.eval_log)
         except (FileExistsError, FileNotFoundError, ValueError) as error:
@@ -288,6 +312,14 @@ def _run(args: argparse.Namespace) -> None:
         except (FileNotFoundError, ValueError) as error:
             raise SystemExit(f"ncm-train encode-codes: {error}") from error
         print(json.dumps({"event": "encoded", "splits": results}), flush=True)
+    elif args.command == "m3-bench":
+        from ncm_train.repo_benchmark import run_repo_benchmark
+
+        try:
+            run_repo_benchmark(args.config, args.overrides, args.variants, warmup=args.warmup, steps=args.steps,
+                               check_grads=args.check_grads, run_root=args.run_dir, out=args.out)
+        except (FileExistsError, FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train m3-bench: {error}") from error
     elif args.command == "benchmark":
         from ncm_train.benchmark import format_table, parse_variant, run_benchmark, write_results
 
