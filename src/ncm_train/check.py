@@ -38,6 +38,9 @@ def load_generator(checkpoint_dir: Path, vqvae: torch.nn.Module, device: torch.d
     if not path.is_file():
         return None, None
     checkpoint = load_checkpoint(path)
+    if (checkpoint["inference"]["config"]["model"] or {}).get("arch") == "ncm-repo":
+        raise ValueError(f"{path} holds an ncm-repo generator (M3): this command measures upstream-architecture "
+                         f"generators only; sample it with `ncm-train continue`")
     model = build_generator(vqvae, checkpoint["inference"]["config"]["model"]).to(device)
     model.load_state_dict(checkpoint["model"], strict=True)
     return model.eval(), checkpoint["inference"]

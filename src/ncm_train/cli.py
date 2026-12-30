@@ -150,7 +150,9 @@ def build_parser() -> argparse.ArgumentParser:
     cont = commands.add_parser(
         "continue", help="continue a text with an exported continuation model: its last window is the prompt, the "
                          "next window is sampled and decoded")
-    cont.add_argument("--checkpoint-dir", required=True, help="export directory of a continuation run")
+    cont.add_argument("--checkpoint-dir", required=True,
+                      help="export directory of a continuation run, or of an ncm-repo (M3) model: that one reads the "
+                           "whole prompt up to its context and every window it writes")
     source = cont.add_mutually_exclusive_group(required=True)
     source.add_argument("--prompt-file", help="text file to continue")
     source.add_argument("--prompt", help="text to continue")
@@ -177,6 +179,12 @@ def build_parser() -> argparse.ArgumentParser:
                            "runs made with the same rule")
     cont.add_argument("--out", help="also write the result as JSON; with --prompts-jsonl the completions as JSONL "
                                     "(required, refused if it exists) and the run's summary as <out>.meta.json")
+    cont.add_argument("--file-start", choices=["file", "none"],
+                      help="ncm-repo models: file = the prompt starts a file (or a repo, or a document), so it gets "
+                           "the one EOS every start has in training; none = text inside a file (no head). Default: "
+                           "file with --prompts-jsonl (MultiPL-E prompts are standalone files) or --path, else none")
+    cont.add_argument("--path", help="ncm-repo models, --prompt / --prompt-file: the file's path, written as its path "
+                                     "header after the EOS (implies --file-start file)")
 
     cont_eval = commands.add_parser(
         "continue-eval", help="continuation metrics of an exported continuation model on a config's validation "
@@ -310,7 +318,7 @@ def _run(args: argparse.Namespace) -> None:
             runtime = load_runtime(args.checkpoint_dir, args.device, args.precision)
             result = continue_prompt(runtime, text, samples=args.samples, windows=args.windows, seed=args.seed,
                                      temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
-                                     batch_size=args.batch_size)
+                                     batch_size=args.batch_size, file_start=args.file_start, path=args.path)
         except (FileNotFoundError, ValueError) as error:
             raise SystemExit(f"ncm-train continue: {error}") from error
         if result["note"]:
@@ -385,12 +393,15 @@ def _continue_jsonl(args: argparse.Namespace) -> None:
     import secrets
     import time
 
-    from ncm_train.continuation import continue_jsonl, load_runtime, read_prompts
+    from ncm_train.continuation import continue_jsonl, load_runtime, prompt_capacity, read_prompts
+    from ncm_train.repo_runtime import is_repo_runtime
 
     out = Path(args.out) if args.out else None
     try:
         if out is None:
             raise ValueError("--prompts-jsonl needs --out (the completions file)")
+        if args.path is not None:
+            raise ValueError("--path names one prompt's file: give it with --prompt or --prompt-file")
         meta = out.with_name(out.name + ".meta.json")
         partial = out.with_name(f"{out.name}.{os.getpid()}-{secrets.token_hex(3)}.partial")
         for path in (out, meta):
@@ -404,10 +415,10 @@ def _continue_jsonl(args: argparse.Namespace) -> None:
         # checks the sampling settings and encodes every prompt now: a bad flag or an empty prompt writes nothing
         records = continue_jsonl(runtime, prompts, samples=args.samples, windows=args.windows, seed=args.seed,
                                  temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
-                                 batch_size=args.batch_size, fit=args.fit_prompt)
+                                 batch_size=args.batch_size, fit=args.fit_prompt, file_start=args.file_start)
     except (FileExistsError, FileNotFoundError, ValueError) as error:
         raise SystemExit(f"ncm-train continue: {error}") from error
-    length = int(runtime.config.model.prefix_len)
+    length, repo = prompt_capacity(runtime), is_repo_runtime(runtime)
     out.parent.mkdir(parents=True, exist_ok=True)
     started, padded, longer, mismatched = time.monotonic(), 0, 0, 0
     try:
@@ -436,7 +447,9 @@ def _continue_jsonl(args: argparse.Namespace) -> None:
     summary = {"prompts": len(prompts), "samples_per_prompt": args.samples,
                "batch_size": min(args.batch_size or args.samples, args.samples), "windows": args.windows,
                "seed": args.seed,
-               "window_tokens": length, "fit_prompt": args.fit_prompt, "padded_prompts": padded,
+               "window_tokens": runtime.window if repo else length,
+               **({"context_tokens": length, "file_start": runtime.file_start} if repo else {}),
+               "fit_prompt": args.fit_prompt, "padded_prompts": padded,
                "prompts_cut_to_last_window": longer,
                "whitespace_mismatch_samples": mismatched,
                "sampling": {key: runtime.sampling[key] for key in ("temperature", "top_k", "top_p")},

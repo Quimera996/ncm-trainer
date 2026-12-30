@@ -341,14 +341,18 @@ def search_problem(
         prefixes, owners, inputs = [], [], []
         for parent, share in zip(parents, shares, strict=True):
             history = prompt_ids + (parent.generated if parent else [])
-            prefix = prompt_window(history, model.window, model.pad)[0]
             real = min(len(history), model.window)
+            pads = getattr(model, "pads_prompts", True)
+            if pads:
+                prefix = prompt_window(history, model.window, model.pad)[0]
+            else:  # a model that reads prompts of any length up to `window` (ncm-repo): the last `window` tokens
+                prefix = history[-model.window:]
             inputs.append(
                 {
                     "parent": parent.id if parent else None,
                     "prompt_text": model.decode(prefix[:real]),
                     "prompt_tokens": real,
-                    "padded": real < model.window,
+                    "padded": pads and real < model.window,
                     "windows": share,
                     "prefix_ids": list(prefix),
                 }
@@ -442,7 +446,7 @@ def search_problem(
         "final_sources": sources,
         "done_found": sum(c.verdict == "done" for c in every),
         "prompt_tokens": len(prompt_ids),
-        "padded": len(prompt_ids) < model.window,
+        "padded": getattr(model, "pads_prompts", True) and len(prompt_ids) < model.window,
         "whitespace_mismatch": sum(not c.aligned for c in final),
     }
     trace = {
@@ -503,8 +507,14 @@ class RuntimeModel:
     """Upstream's `Generator` (`continuation.load_runtime`) as a `Model`; `batch_size` windows per call (None: all)."""
 
     def __init__(self, runtime, batch_size: int | None = None) -> None:
+        from ncm_train.continuation import prompt_capacity
+        from ncm_train.repo_runtime import is_repo_runtime
+
         self.runtime = runtime
-        self.window = int(runtime.config.model.prefix_len)
+        # an ncm-repo export reads each prefix whole up to its context (`window`), never padded
+        self.repo = is_repo_runtime(runtime)
+        self.pads_prompts = not self.repo
+        self.window = prompt_capacity(runtime)
         self.eos, self.pad = runtime.eos, runtime.pad
         self.batch_size = batch_size
 
@@ -512,6 +522,8 @@ class RuntimeModel:
         from ncm_train.continuation import require_prompt_pad
 
         ids = self.runtime.tokenizer.pre_tokenizer.encode(text)
+        if ids and self.repo:  # the prompt head (a leading EOS for a file start) before a prompt that has tokens
+            return self.runtime.prompt_head() + list(ids)
         if ids:
             require_prompt_pad(self.runtime, ids, self.window)
         return ids
@@ -527,6 +539,9 @@ class RuntimeModel:
     def sample(self, prefixes: list[list[int]]) -> list[list[int]]:
         import torch
 
+        if self.repo:
+            return self.runtime.generate_rows([list(prefix) for prefix in prefixes], windows=1,
+                                              batch_size=self.batch_size)
         step = len(prefixes) if self.batch_size is None else self.batch_size
         out: list[list[int]] = []
         with torch.no_grad():
@@ -544,11 +559,14 @@ def load_model(
     top_k: int | None,
     top_p: float | None,
     batch_size: int | None,
+    file_start: str | None = None,
 ) -> tuple[RuntimeModel, dict]:
-    """The export as a `Model`, and its provenance with the sampling settings in use."""
-    from ncm_train.continuation import load_runtime, set_sampling
+    """The export as a `Model`, and its provenance with the sampling settings in use. `file_start`: ncm-repo exports
+    only (`continuation.set_file_start`; default file, MultiPL-E prompts are standalone files)."""
+    from ncm_train.continuation import load_runtime, set_file_start, set_sampling
 
     runtime = load_runtime(checkpoint_dir, device, precision)
+    set_file_start(runtime, file_start, default="file")
     sampling = set_sampling(runtime, temperature, top_k, top_p)
     return RuntimeModel(runtime, batch_size), {**runtime.provenance, "sampling": sampling}
 
