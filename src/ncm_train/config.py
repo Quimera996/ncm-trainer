@@ -83,6 +83,10 @@ export_files: {}        # name -> file copied into the export and listed under `
 data:
   window:
     short_stories: pad       # tokenizer default; the generator default is skip
+  # M3: windows from the packed output instead of the .bin files (ncm_train/packed_windows.py); then train_bin and
+  # valid_bin are null and data.window is not used. A mapping: train, valid (lists of pass folders, e.g.
+  # <packed>/train/code/pass-0), buffer_parts (8), updates_per_part (25), verify (true: check every part's SHA-256)
+  packed: null
 train:
   ignore_pad_in_loss: true   # pad positions are no reconstruction targets and are not scored
   quantizer_fp32: true
@@ -309,6 +313,7 @@ LEGACY_VALUES = {
         "train.compile_allow_cudagraph_accumulation": False,
     },
     "tokenizer": {
+        "data.packed": None,
         "train.lean_quantizer": False,
         "train.fast_code_search": False,
         "train.prefetch_batches": False,
@@ -527,6 +532,7 @@ def _validate(config: DictConfig) -> None:
             )
         _number(config, "train.kmeans_init.num_windows", minimum=1, whole=True)
         _number(config, "train.kmeans_init.iters", minimum=1, whole=True)
+        _validate_packed(config)
     else:
         _number(config, "train.level0_unigram_windows", minimum=1, whole=True)
         for key in ("train.prefetch_batches", "train.level_attention", "train.flex_attention"):
@@ -573,6 +579,41 @@ def _validate(config: DictConfig) -> None:
         if float(config.train.ema.decay) >= 1:
             raise ValueError(f"train.ema.decay must be below 1, got {config.train.ema.decay!r}")
         _choice(config, "train.ema.device", EMA_DEVICES)
+
+
+PACKED_KEYS = {"train": None, "valid": None, "buffer_parts": 8, "updates_per_part": 25, "verify": True}
+
+
+def _validate_packed(config: DictConfig) -> None:
+    """`data.packed` (tokenizer stage): the pass folders of the M3 packed output, or null for the .bin files. Fills
+    in the defaults of its optional keys."""
+    packed = OmegaConf.select(config, "data.packed")
+    if packed is None:
+        for key in ("data.train_bin", "data.valid_bin"):
+            value = OmegaConf.select(config, key)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{key} must be a file path (or set data.packed for the M3 packed output), "
+                                 f"got {value!r}")
+        return
+    if not isinstance(packed, DictConfig):
+        raise ValueError(f"data.packed must be a mapping or null, got {packed!r}")
+    unknown = [str(key) for key in packed if key not in PACKED_KEYS]
+    if unknown:
+        raise ValueError(f"Unknown keys in data.packed: {', '.join(unknown)}; known: {', '.join(PACKED_KEYS)}")
+    for key, default in PACKED_KEYS.items():
+        if key not in packed and default is not None:
+            packed[key] = default
+    for split in ("train", "valid"):
+        dirs = packed.get(split)
+        if not isinstance(dirs, ListConfig) or not dirs or not all(isinstance(d, str) and d for d in dirs):
+            raise ValueError(f"data.packed.{split} must be a non-empty list of pass folders, got {dirs!r}")
+    for key in ("data.train_bin", "data.valid_bin"):
+        if OmegaConf.select(config, key) is not None:
+            raise ValueError(f"{key} must be null with data.packed: the windows come from the packed passes")
+    _number(config, "data.packed.buffer_parts", minimum=1, whole=True)
+    _number(config, "data.packed.updates_per_part", minimum=1, whole=True)
+    if not isinstance(packed.verify, bool):
+        raise ValueError(f"data.packed.verify must be true or false, got {packed.verify!r}")
 
 
 def _validate_continuation(config: DictConfig) -> None:

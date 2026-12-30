@@ -527,6 +527,7 @@ def _pass_manifest(state: PassState, record: dict, fingerprint: str, parts: list
     stats = state.packer.stats
     return {
         "dataset": "M3 packed v1",
+        "format_version": PACKED_FORMAT_VERSION,
         "format": {
             "tokens": "part-NNNNN.tokens.bin.zst: uint16, sequences x seq_len tokens",
             "prev": "part-NNNNN.prev.npy: uint16 per sequence, r_0 (the real token before it; EOS at a true start)",

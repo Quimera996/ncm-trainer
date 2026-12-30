@@ -268,7 +268,9 @@ class PackedPass:
             raise PackedError(f"{path}: size / SHA-256 differ from the manifest")
         return data
 
-    def load_part(self, index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def load_part(self, index: int, cache: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """A part's tokens, r_0 and segment rows. `cache`: keep it as the one part this reader holds (a caller with
+        its own cache passes False)."""
         if self._cache is not None and self._cache[0] == index:
             return self._cache[1]
         entry = self.parts[index]
@@ -281,7 +283,8 @@ class PackedPass:
         prev = np.load(io.BytesIO(self._bytes(names[1], files[names[1]])), allow_pickle=False)
         segments = np.load(io.BytesIO(self._bytes(names[2], files[names[2]])), allow_pickle=False)
         out = (tokens, prev, segments)
-        self._cache = (index, out)
+        if cache:
+            self._cache = (index, out)
         return out
 
     def sequence(self, i: int) -> Sequence:

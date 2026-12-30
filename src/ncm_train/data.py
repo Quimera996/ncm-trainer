@@ -546,6 +546,17 @@ def open_windows(data_config, split: str, window_length: int) -> TokenWindows:
     return TokenWindows(tokens, spec, offsets)
 
 
+def open_window_set(data_config, split: str, window_length: int):
+    """The tokenizer stage's windows of `split`: from the M3 packed output when `data.packed` is set
+    (`ncm_train.packed_windows`), else from the `.bin` files (`open_windows`)."""
+    packed = data_config.get("packed")
+    if packed is not None:
+        from ncm_train.packed_windows import open_packed_windows
+
+        return open_packed_windows(packed, split, window_length)
+    return open_windows(data_config, split, window_length)
+
+
 def open_pairs(data_config, split: str, window_length: int, prompt_windows: int = 1,
                min_successor_tokens: int | None = None, prompt_pad_token_id: int | None = None,
                short_prompts: ShortPrompts | None = None) -> WindowPairs:
