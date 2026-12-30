@@ -31,3 +31,6 @@ dist/
 
 # Release working files (scan report, drafts); not part of the public repo.
 release/
+
+# Scratch folders made by tempfile in the working directory (tools, ad hoc checks).
+/tmp*/
