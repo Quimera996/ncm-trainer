@@ -35,7 +35,9 @@ Both agree at the finest level (l_k = window). `level_positions` is the one func
 (upstream's `precompute_rope_cos_sin`): the same token pattern at raw index 0 and at raw index 5,000 gets slightly
 different angles (float32 spacing is ~5e-4 at 5,000). A test that compares the teacher-forced logits of a window
 in a training sequence with the runtime's for the same prompt must place the document at the same raw index in both
-(e.g. 0), or allow a tolerance.
+(e.g. 0), or allow a tolerance. Packed pairs do that for every pair: `build_layout(..., restart_positions=True)`
+counts positions from 0 again at each document's first raw position (RoPE is relative, so this changes nothing but
+the float32 rounding), and a pair's logits then equal the runtime's for its prompt wherever it was packed.
 
 The block mask FlexAttention skips blocks with is built from the same rule a few query blocks at a time
 (`RepoLayout.block_mask`), never as a dense N^2 mask: torch's eager `create_block_mask` materialises one (2.4 G
@@ -222,7 +224,7 @@ class RepoLayout:
 
 
 def build_layout(raw_doc: torch.Tensor, ctx_end: torch.Tensor, levels: Sequence[int], window: int,
-                 variant: str = "baseline") -> RepoLayout:
+                 variant: str = "baseline", restart_positions: bool = False) -> RepoLayout:
     """The layout of a batch: `raw_doc` [batch, S] the document of every raw position (PAD_DOC for padding, else
     >= 0), `ctx_end` [batch, W] the raw index of the last token before each window (ABSENT for an absent window),
     `levels` all of the compressor's level lengths (level 0 first; it must have length 1: it is read at ctx_end),
@@ -234,7 +236,13 @@ def build_layout(raw_doc: torch.Tensor, ctx_end: torch.Tensor, levels: Sequence[
     one; ids may repeat across rows). Padding may sit anywhere.
 
     Pretraining: `pretraining_layout`. Pairs: ctx_end is the prompt's last raw index, the doc the pair's id; only
-    target windows have code blocks."""
+    target windows have code blocks.
+
+    `restart_positions`: positions count from 0 again at the first raw position of every run of one document id
+    (`document_positions`), and code positions follow from that local ctx_end. The mask is unchanged (it uses raw
+    indices). For packed pairs (`ncm_train.pairs_v2`): each pair then sits at the positions the runtime gives the
+    same prompt (its stream from position 0), so a pair's logits do not depend on where it was packed (RoPE angles
+    are float32: see the module docstring)."""
     levels = tuple(int(length) for length in levels)
     if len(levels) < 2 or levels[0] != 1:
         raise ValueError(f"levels must start with a level of length 1 (read at r_ctx_end) and have at least two "
@@ -271,14 +279,33 @@ def build_layout(raw_doc: torch.Tensor, ctx_end: torch.Tensor, levels: Sequence[
     block = torch.cat([torch.full((batch, raw_length), RAW_BLOCK, dtype=torch.long, device=device),
                        block_ids.expand(batch, -1)], dim=1)
 
-    shared = bool(torch.equal(ctx_end, ctx_end[:1].expand_as(ctx_end)))
-    ends = ctx_end[:1] if shared else ctx_end
-    codes = code_positions(ends.clamp(min=0), predicted, window, variant).reshape(ends.shape[0], -1)
-    positions = torch.cat([raw_index.to(torch.float32).expand(ends.shape[0], -1), codes], dim=1)
-    if shared:
-        positions = positions[0]
+    if restart_positions:
+        raw_positions = document_positions(raw_doc)
+        local_end = torch.where(present, raw_positions.gather(1, ctx_end.clamp(min=0)), torch.zeros_like(ctx_end))
+        codes = code_positions(local_end, predicted, window, variant).reshape(batch, -1)
+        positions = torch.cat([raw_positions.to(torch.float32), codes], dim=1)
+        if bool(torch.equal(positions, positions[:1].expand_as(positions))):
+            positions = positions[0]
+    else:
+        shared = bool(torch.equal(ctx_end, ctx_end[:1].expand_as(ctx_end)))
+        ends = ctx_end[:1] if shared else ctx_end
+        codes = code_positions(ends.clamp(min=0), predicted, window, variant).reshape(ends.shape[0], -1)
+        positions = torch.cat([raw_index.to(torch.float32).expand(ends.shape[0], -1), codes], dim=1)
+        if shared:
+            positions = positions[0]
     return RepoLayout(raw_length, int(window), levels, variant, ctx_end, window_doc, doc.contiguous(),
                       limit.contiguous(), block.contiguous(), positions.contiguous())
+
+
+def document_positions(raw_doc: torch.Tensor) -> torch.Tensor:
+    """[batch, S] long: every raw index minus the first index of its run of one document id (padding runs too), so
+    each document's positions start at 0."""
+    batch, length = raw_doc.shape
+    index = torch.arange(length, device=raw_doc.device).expand(batch, -1)
+    starts = torch.ones_like(raw_doc, dtype=torch.bool)
+    starts[:, 1:] = raw_doc[:, 1:] != raw_doc[:, :-1]
+    first = torch.where(starts, index, torch.zeros_like(index)).cummax(dim=1).values
+    return index - first
 
 
 def check_contiguous_documents(raw_doc: torch.Tensor) -> None:

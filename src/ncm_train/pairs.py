@@ -6,7 +6,7 @@ the pairs are given instead, one prompt and one target each, in two NumPy files 
     <pairs_dir>/pairs_train.npz, pairs_validation.npz   (numpy.savez, uncompressed)
         prompt_tokens   uint16, every prompt back to back      prompt_offsets  int64, n + 1 (0 .. len)
         target_tokens   uint16, every target back to back      target_offsets  int64, n + 1 (0 .. len)
-        kind            uint8, n: 0 function, 1 repair, 2 plain continuation
+        kind            uint8, n: 0 function, 1 repair, 2 plain continuation, 3 commit edit (`KINDS`)
         weight          float32, n: sampling weight (>= 0, not all 0)
         target_complete uint8, n (optional, default all 1): 1 when the text ends with the target (the end token
                         follows it), 0 when it goes on (a continuation target of a full window: no end token)
@@ -49,7 +49,7 @@ from ncm_train.data import STREAM_DATA, STREAM_PAIRS, WindowSpec, derived_seed
 
 SPLIT_FILES = {"train": "pairs_train.npz", "valid": "pairs_validation.npz"}
 MANIFEST_FILE = "manifest.json"
-KINDS = ("function", "repair", "continuation")  # kind 0, 1, 2
+KINDS = ("function", "repair", "continuation", "commit_edit")  # kind 0, 1, 2, 3 (3: pairs v2, `pairs_v2`)
 # How a target is fitted to its window (part of a codes cache's identity, so codes of another rule are refused):
 # 2 = tokens, the end token when complete, pad; a target that goes on is a full window
 FIT_RULE = 2
