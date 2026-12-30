@@ -13,6 +13,12 @@ samples it: `generate(None, prompt_tokens)`.
 `evaluate_export`   `ncm-train continue-eval`: on the validation pairs of a config, the cross-entropy of the next
                     window given its prompt (and given a mismatched prompt), the same windows under an unconditional
                     generator (`--baseline`), and how close a greedy continuation comes to the real next window.
+
+An export of the M3 generator (`model.arch: ncm-repo`) loads as our own runtime instead (`repo_runtime.RepoRuntime`):
+its prompt is the whole text up to the model's context (8,064 tokens at 8k), never padded, each window appended to it;
+one EOS only for a file start (`file_start`: file = EOS, none = no head), as every file, repo or document starts in
+training, optionally followed by the file's path header. `continue_prompt`, `continue_jsonl` and the ruby-eval models
+take both kinds; `continue-eval` measures upstream-architecture models only.
 """
 
 from __future__ import annotations
@@ -60,8 +66,13 @@ def load_runtime(checkpoint_dir: str | Path, device: str = "auto", precision: st
     use_upstream()
     from utils.generation import Generator
 
+    from ncm_train.repo_runtime import is_repo_config, load_repo_runtime
+
     checkpoint_dir = Path(checkpoint_dir)
     config = OmegaConf.load(checkpoint_dir / "config.yaml")
+    if is_repo_config(config):  # the M3 generator: our own runtime (upstream's Generator cannot run it)
+        with contextlib.redirect_stdout(sys.stderr):
+            return load_repo_runtime(checkpoint_dir, device, precision)
     if not config.model.get("predict_level0", False) or int(config.model.prefix_len) < 2:
         raise ValueError(f"{checkpoint_dir} holds an unconditional generator (model.prefix_len "
                          f"{config.model.prefix_len}); continuation needs a model trained with continuation.enabled")
@@ -142,6 +153,11 @@ def smallest_codebook(model) -> int:
     """How many codes the smallest of the model's output heads chooses from: every level's head (`vocab_sizes`)
     and, in a conditional model, the first level's own head (`predict_level0`), over the tokenizer's first
     codebook. Upstream's top-k sampling (`torch.topk`) fails on a head with fewer codes than k."""
+    from ncm_train.repo_model import NcmRepoModel
+    from ncm_train.upstream import codebook_sizes
+
+    if isinstance(model, NcmRepoModel):  # level 0's head and the tied heads of levels 1 .. K-1: every codebook
+        return min(codebook_sizes(model.vqvae_local[0]))
     sizes = [int(size) for size in model.vocab_sizes]
     if getattr(model, "predict_level0", False):
         sizes.append(int(model.vqvae_local[0].vq.vqvae_vocab_sizes[0]))
@@ -167,11 +183,50 @@ def set_sampling(runtime, temperature: float | None, top_k: int | None, top_p: f
 _set_sampling = set_sampling  # the old name
 
 
+def prompt_capacity(runtime) -> int:
+    """The most prompt tokens the model is given: M2's prompt window (`model.prefix_len`), or an ncm-repo model's
+    context (`max_context` minus one window)."""
+    from ncm_train.repo_runtime import is_repo_runtime
+
+    return int(runtime.capacity) if is_repo_runtime(runtime) else int(runtime.config.model.prefix_len)
+
+
+def set_file_start(runtime, file_start: str | None, default: str) -> str | None:
+    """What the prompts start with (`repo_runtime.FILE_STARTS`: file = EOS, none = no head): `file_start` when
+    given, else `default`. ncm-repo models only; giving it for another model is refused (M2 prompts are a window and
+    never got one). Returns the setting in use (None for an M2 runtime); the runtime's provenance records it, so the
+    commands' summaries do."""
+    from ncm_train.repo_runtime import FILE_STARTS, is_repo_runtime
+
+    if not is_repo_runtime(runtime):
+        if file_start is not None:
+            raise ValueError("--file-start applies to ncm-repo models only")
+        return None
+    mode = default if file_start is None else file_start
+    if mode not in FILE_STARTS:
+        raise ValueError(f"--file-start must be one of {', '.join(FILE_STARTS)}, got {mode!r}")
+    runtime.file_start = mode
+    runtime.provenance["file_start"] = runtime.file_start
+    return runtime.file_start
+
+
+def repo_prompt(runtime, ids: list[int]) -> tuple[list[int], str | None]:
+    """An ncm-repo prompt as the model is given it: its last `capacity` tokens, with a note when it was cut."""
+    fitted, cut = runtime.generator.fit_ids(ids)
+    note = (f"the prompt has {len(ids)} tokens, more than the {runtime.capacity} the model reads; its first "
+            f"{len(ids) - runtime.capacity} are left out") if cut else None
+    return fitted, note
+
+
 @torch.no_grad()
 def _sample_windows(runtime, prompt: list[int], samples: int, windows: int, batch_size: int | None) -> list[list[int]]:
     """The token ids `samples` continuations of the prompt window `prompt` write: `windows` windows each, every
     window prompted by the window before it; a sample stops at its end-of-story token (kept). Samples are drawn
     `batch_size` at a time (None = all at once), in order, from torch's global generator: the caller seeds it."""
+    from ncm_train.repo_runtime import is_repo_runtime
+
+    if is_repo_runtime(runtime):  # the whole prompt, each window appended to it (no window cut)
+        return runtime.continue_ids(prompt, samples, windows, batch_size)
     length = int(runtime.config.model.prefix_len)
     step = samples if batch_size is None else int(batch_size)
     written: list[list[int]] = []
@@ -202,18 +257,37 @@ def _sample_windows(runtime, prompt: list[int], samples: int, windows: int, batc
 @torch.no_grad()
 def continue_prompt(runtime, text: str, samples: int = 1, windows: int = 1, seed: int = 7,
                     temperature: float | None = None, top_k: int | None = None, top_p: float | None = None,
-                    batch_size: int | None = None) -> dict:
+                    batch_size: int | None = None, file_start: str | None = None, path: str | None = None) -> dict:
     """Continue `text`: `samples` continuations of `windows` windows each, every window prompted by the window
     before it (the text's last window first); a sample stops at its end-of-story token. Sampling settings default
     to the export's `generation` block; temperature 0 is greedy. `batch_size`: samples drawn at a time (None = all
-    at once). An empty prompt (no tokens) is refused before any sampling."""
-    length = int(runtime.config.model.prefix_len)
+    at once). An empty prompt (no tokens) is refused before any sampling.
+
+    An ncm-repo model is prompted with the whole text (up to its context) and every window it writes; `file_start`
+    (`file`: EOS, `none`: the default) puts the EOS a file start has in training before the text, and `path` the
+    file's path header after it (with `path` the default is `file`). Both are refused for an
+    M2 model. `prompt_tokens` counts the head (`head_tokens` of them)."""
+    from ncm_train.repo_runtime import is_repo_runtime
+
+    repo = is_repo_runtime(runtime)
+    if path is not None and not repo:
+        raise ValueError("--path applies to ncm-repo models only")
+    if path is not None and file_start == "none":
+        raise ValueError("a path header follows the EOS of a file start: --path cannot go with --file-start none")
+    set_file_start(runtime, file_start, default="file" if path is not None else "none")
+    length = prompt_capacity(runtime)
     sampling = set_sampling(runtime, temperature, top_k, top_p)
-    ids = runtime.tokenizer.pre_tokenizer.encode(text)
-    if not ids:  # as `continue_prompts` refuses an empty prompt of a --prompts-jsonl file
+    head = runtime.prompt_head(path=path) if repo else []
+    text_ids = runtime.tokenizer.pre_tokenizer.encode(text)
+    if not text_ids:  # as `continue_prompts` refuses an empty prompt of a --prompts-jsonl file
         raise ValueError("prompt is empty")
-    require_prompt_pad(runtime, ids, length)
-    prompt, note = prompt_window(ids, length, runtime.pad, getattr(runtime, "provenance", {}).get("short_prompts"))
+    ids = head + list(text_ids)
+    if repo:
+        prompt, note = repo_prompt(runtime, ids)
+    else:
+        require_prompt_pad(runtime, ids, length)
+        prompt, note = prompt_window(ids, length, runtime.pad,
+                                     getattr(runtime, "provenance", {}).get("short_prompts"))
     torch.manual_seed(seed)
     written = _sample_windows(runtime, prompt, samples, windows, batch_size)
     return {
@@ -222,6 +296,7 @@ def continue_prompt(runtime, text: str, samples: int = 1, windows: int = 1, seed
         "prompt_tokens": len(ids),
         "note": note,
         "sampling": sampling,
+        **({"file_start": runtime.file_start, "path": path, "head_tokens": len(head)} if repo else {}),
         "continuations": [{"text": runtime.decode(row), "token_ids": row} for row in written],
     }
 
@@ -312,7 +387,8 @@ def fit_prompt(text: str, encode, length: int, rule: str = "tokens") -> tuple[li
 
 def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1, seed: int = 7,
                    temperature: float | None = None, top_k: int | None = None, top_p: float | None = None,
-                   batch_size: int | None = None, fit: str = "tokens") -> Iterator[dict]:
+                   batch_size: int | None = None, fit: str = "tokens",
+                   file_start: str | None = None) -> Iterator[dict]:
     """Continue every prompt of `prompts` (`read_prompts`): yields one record per prompt, in order,
 
         {"name", "completions": [decoded text of each sample's windows, without the prompt],
@@ -330,14 +406,26 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
     The sampling settings and every prompt are checked here, before the first record is asked for, so a bad
     setting or an empty prompt fails before any output is written. `fit`: how a prompt over the window is fitted
     (`fit_prompt`); with `comments` each record also holds `prompt_fit` (the default, `tokens`, writes the records of
-    before, unchanged)."""
-    length = int(runtime.config.model.prefix_len)
+    before, unchanged).
+
+    An ncm-repo model reads each prompt whole (up to its context, never padded: `padded` is always false), after the
+    file-start head of `file_start` (default `file`: a MultiPL-E prompt is a standalone file, so one EOS as before
+    every file, repo or document in training); each record then also holds `head_tokens`, the part of
+    `prompt_tokens` that is the head.
+    `file_start` is refused for an M2 model."""
+    from ncm_train.repo_runtime import is_repo_runtime
+
+    repo = is_repo_runtime(runtime)
+    set_file_start(runtime, file_start, default="file")
+    length = prompt_capacity(runtime)
     set_sampling(runtime, temperature, top_k, top_p)
+    head = runtime.prompt_head() if repo else []
+    encode = runtime.tokenizer.pre_tokenizer.encode
     encoded = []
     for item in prompts:
         text, suffix = split_trailing_whitespace(item["prompt"])
-        ids, fitted = fit_prompt(text, runtime.tokenizer.pre_tokenizer.encode, length, fit)
-        if not ids:
+        ids, fitted = fit_prompt(text, lambda part: head + list(encode(part)), length, fit)
+        if len(ids) == len(head):  # no text tokens
             raise ValueError(f"prompt {item['name']!r} is empty")
         require_prompt_pad(runtime, ids, length)
         encoded.append((item["name"], ids, suffix, fitted))
@@ -345,13 +433,15 @@ def continue_jsonl(runtime, prompts: list[dict], samples: int, windows: int = 1,
     @torch.no_grad()
     def records() -> Iterator[dict]:
         for name, ids, suffix, fitted in encoded:
-            prompt, _ = prompt_window(ids, length, runtime.pad)
+            prompt = repo_prompt(runtime, ids)[0] if repo else prompt_window(ids, length, runtime.pad)[0]
             torch.manual_seed(prompt_seed(seed, name))
             written = _sample_windows(runtime, prompt, samples, windows, batch_size)
             healed = [heal_completion(runtime.decode(row), suffix) for row in written]
             record = {"name": name, "completions": [text for text, _ in healed],
-                      "prompt_tokens": fitted["prompt_tokens"], "padded": len(ids) < length,
+                      "prompt_tokens": fitted["prompt_tokens"], "padded": not repo and len(ids) < length,
                       "whitespace_mismatch": sum(not aligned for _, aligned in healed)}
+            if repo:
+                record["head_tokens"] = len(head)
             if fit != "tokens":
                 record["prompt_fit"] = {**fitted, "tokens_given": min(len(ids), length)}
             yield record

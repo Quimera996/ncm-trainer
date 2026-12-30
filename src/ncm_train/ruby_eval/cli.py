@@ -128,6 +128,9 @@ def add_parser(commands) -> argparse.ArgumentParser:
                          "Compare runs made with the same rule")
     rl.add_argument("--pairs-manifest", help="manifest.json of the M2.1 pairs: warn when the Ruby or Prism version it "
                                              "records differs from this one's")
+    rl.add_argument("--file-start", choices=["file", "none"],
+                    help="ncm-repo models: file = each prompt gets the one EOS a file start has in training (default: "
+                         "MultiPL-E prompts are standalone files), none = no head; refused for M2 models")
     se = sub.add_parser("search", help="completions of MultiPL-E Ruby problems by syntax-guided search: windows "
                                        "checked by Prism, the unfinished ones continued (docs/ruby.md)")
     se.add_argument("--checkpoint-dir", required=True, help="export directory of a continuation model")
@@ -155,6 +158,9 @@ def add_parser(commands) -> argparse.ArgumentParser:
     se.add_argument("--device", default="auto")
     se.add_argument("--precision", default="fp32", choices=["fp32", "bf16"], help="bf16 is used on CUDA only")
     se.add_argument("--ruby", default="ruby", help="Ruby >= 3.4 (Prism)")
+    se.add_argument("--file-start", choices=["file", "none"],
+                    help="ncm-repo models: file = each prompt gets the one EOS a file start has in training (default: "
+                         "MultiPL-E prompts are standalone files), none = no head; refused for M2 models")
 
     show = sub.add_parser("search-show", help="one problem's search from a `search --trace` file: every round's "
                                               "input, every candidate's raw window, cut, verdict and Prism errors")
@@ -426,9 +432,10 @@ def _repair_loop(args, model=None) -> dict:
             raise ValueError(f"no problems in {args.dataset}")
         provenance, sampling = {}, {}
         if model is None:
-            from ncm_train.continuation import _set_sampling, load_runtime
+            from ncm_train.continuation import _set_sampling, load_runtime, set_file_start
 
             runtime = load_runtime(args.checkpoint_dir, args.device, args.precision)
+            set_file_start(runtime, getattr(args, "file_start", None), default="file")
             sampling = _set_sampling(runtime, args.temperature, args.top_k, args.top_p)
             provenance = runtime.provenance
             model = repair.RuntimeModel(runtime)
@@ -514,7 +521,8 @@ def _search(args) -> None:
             raise ValueError("no problems")
         parser = syntax.PrismParser(args.ruby)
         model, provenance = search.load_model(args.checkpoint_dir, args.device, args.precision, args.temperature,
-                                              args.top_k, args.top_p, args.batch_size)
+                                              args.top_k, args.top_p, args.batch_size,
+                                              file_start=getattr(args, "file_start", None))
         # encodes and checks every prompt now: an empty one fails before anything is generated or written
         results = search.search(model, problems, settings, parser.parse, args.seed)
     except (OSError, KeyError, ValueError, syntax.PrismError) as error:

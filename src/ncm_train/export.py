@@ -36,6 +36,21 @@ result unchanged, as long as the architecture is the one that upstream config de
 architecture use `generate.py --config <out>/generation.yaml`; that file names the export directory
 by its absolute path, so after copying or moving the export pass `--checkpoint-dir` as well.
 
+An ncm-repo generator (the M3 architecture, `model.arch: ncm-repo`; `export_repo_model` for a model in memory, or a
+generator run whose config says so) is exported as
+
+    <out>/tokenizer.pt     as above, unchanged (upstream format), with its pre-tokenizer files
+    <out>/generator.pt     {"model": state_dict under upstream's names (ctx_wte, transformer.*, lm_head_l0, lm_heads,
+                                     lvl_1L),
+                            "inference": {"config": {model, generation, checkpoints}, "tokenizer_fingerprint": hash,
+                                          "weights": "raw" | "ema"}}
+    <out>/config.yaml      task, checkpoints, model (the ncm-repo block, with `arch: ncm-repo`),
+                           tokenizer, generation (sampling defaults, plus our runtime's `max_context` and
+                           `slide_tokens`)
+
+and nothing for upstream `generate.py`, which cannot run it (no generation.yaml, no prompts; an earlier export's are
+removed). `ncm-train continue` and `ruby-eval` load it with our runtime (`repo_runtime.RepoRuntime`).
+
 Every export is staged: all files are written under temporary names first and renamed into place
 only when everything is there. A failure while they are written leaves the directory as it was. The
 renames then happen one after another and are not one atomic step: if one of them fails (a file
@@ -418,6 +433,11 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
     config, extra = checkpoint["config"], checkpoint["extra"]
     if tokenizer is None:
         tokenizer = _stage_existing_tokenizer(out_dir, checkpoint, staged, given=given_tokenizer)
+    if (config.get("model") or {}).get("arch") == "ncm-repo":
+        _stage_repo_generator(staged, config["model"], _float_cpu(checkpoint["model"]), tokenizer,
+                              extra["tokenizer_fingerprint"], weights, extra.get(EMA_STATE_KEY),
+                              config.get("generation"), config.get("task", "ncm-repo"))
+        return
     tokenizer_config = copy.deepcopy(tokenizer["inference"]["config"])
     tokenizer_config["vqvae"]["checkpoint_path"] = TOKENIZER_FILE
 
@@ -482,6 +502,80 @@ def _stage_generator(checkpoint: dict, out_dir: Path, staged: _Staged, tokenizer
         "seed": 7,
         "generation": {"cut_at_eos": True},
     }))
+
+
+# The `generation` block of an ncm-repo export: what our runtime reads, with its defaults (`repo_runtime`).
+REPO_GENERATION = {"temperature": 1.0, "top_k": 0, "top_p": 1.0, "max_context": 8192, "slide_tokens": None}
+REPO_SLIDE_TOKENS = 1024  # the runtime's default (`repo_runtime.DEFAULT_SLIDE_TOKENS`), at most max_context - window
+
+
+def _repo_generation(given: dict | None, window: int) -> dict:
+    """The `generation` block of an ncm-repo export: `given` over `REPO_GENERATION` (an explicit null is the default;
+    slide_tokens defaults to 1,024, at most max_context - window). Keys the runtime does not read are refused, except
+    a CFG scale of 0 (M2 configs carry one)."""
+    given = {key: value for key, value in dict(given or {}).items() if value is not None}
+    if float(given.pop("cfg_scale", 0.0) or 0.0) != 0.0:
+        raise ValueError("generation.cfg_scale: the ncm-repo runtime has no classifier-free guidance; set it to 0")
+    unknown = sorted(set(given) - set(REPO_GENERATION))
+    if unknown:
+        raise ValueError(f"generation.{unknown[0]}: the ncm-repo runtime reads only {', '.join(REPO_GENERATION)}")
+    generation = {**REPO_GENERATION, **given}
+    if generation["slide_tokens"] is None:
+        generation["slide_tokens"] = min(REPO_SLIDE_TOKENS, int(generation["max_context"]) - int(window))
+    return generation
+
+
+def _stage_repo_generator(staged: _Staged, model_block, state: dict, tokenizer: dict, fingerprint: str,
+                          weights: str = "raw", ema_state: dict | None = None, generation: dict | None = None,
+                          task: str = "ncm-repo") -> None:
+    """Collect `generator.pt` and `config.yaml` of an ncm-repo export into `staged` (the tokenizer is staged by the
+    caller): the model is built on `tokenizer` (a tokenizer.pt payload) and loaded with `state` first, so a state that
+    does not fit fails here rather than at inference. `weights` ema: `ema_state` (the run's `WeightEma` state)
+    replaces the trainable parameters, as for an M2 export."""
+    from ncm_train.repo_model import NcmRepoModel, complete_model_block
+
+    tokenizer_config = copy.deepcopy(tokenizer["inference"]["config"])
+    tokenizer_config["vqvae"]["checkpoint_path"] = TOKENIZER_FILE
+    files = {"generator": GENERATOR_FILE, "tokenizer": TOKENIZER_FILE,
+             **_pre_tokenizer_names(tokenizer_config["pre_tokenizer"])}
+    block = OmegaConf.to_container(complete_model_block(model_block), resolve=True)
+    vqvae = build_vqvae(tokenizer_config["vqvae"])
+    vqvae.load_state_dict(tokenizer["model"], strict=True)
+    vqvae.requires_grad_(False)
+    model = NcmRepoModel(vqvae.eval(), block)
+    model.load_state_dict(state, strict=True)
+    if weights == "ema":
+        state = averaged_state(model, ema_state)
+    generation = _repo_generation(generation, int(tokenizer_config["vqvae"]["context_length"]))
+    inference = {"config": {"model": block, "generation": generation, "checkpoints": files},
+                 FINGERPRINT_KEY: fingerprint, WEIGHTS_KEY: weights}
+    staged.payloads[GENERATOR_FILE] = {"model": state, "inference": inference}
+    # upstream generate.py cannot run this model: no generation.yaml or prompts, and none left from an earlier export
+    staged.removes += [GENERATION_FILE, PROMPTS_FILE, REFERENCES_FILE]
+    staged.texts[CONFIG_FILE] = OmegaConf.to_yaml(OmegaConf.create({
+        "task": task, "checkpoints": files, "model": block, "tokenizer": tokenizer_config, "generation": generation}))
+
+
+def export_repo_model(out_dir: str | Path, model, tokenizer: str | Path, generation: dict | None = None,
+                      task: str = "ncm-repo") -> Path:
+    """Export an ncm-repo model held in memory (`repo_model.NcmRepoModel`, raw weights) into `out_dir`, beside the
+    tokenizer it was built on: `tokenizer` is that `tokenizer.pt` (or an export directory holding it and its
+    pre-tokenizer files), copied in with those files. A model built on other compressor weights is refused.
+    `generation`: sampling defaults and runtime settings (`REPO_GENERATION`). Returns the `generator.pt` path."""
+    out_dir = Path(out_dir)
+    source = _given_tokenizer(tokenizer)
+    fingerprint = state_fingerprint(load_checkpoint(source)["model"])
+    built_on = state_fingerprint(_float_cpu(model.vqvae_local[0].state_dict()))
+    if built_on != fingerprint:
+        raise ValueError(f"the model was built on other compressor weights than {source}'s. Nothing was written.")
+    staged = _Staged()
+    record = {"extra": {"tokenizer_fingerprint": fingerprint, "tokenizer_path": str(source)}, "config": {}}
+    tokenizer_checkpoint = _stage_existing_tokenizer(out_dir, record, staged, given=source)
+    _stage_repo_generator(staged, model.config, _float_cpu(model.state_dict()), tokenizer_checkpoint, fingerprint,
+                          generation=generation, task=task)
+    staged.install(out_dir)
+    _report(out_dir, staged)
+    return out_dir / GENERATOR_FILE
 
 
 def _report(out_dir: Path, staged: _Staged) -> None:
