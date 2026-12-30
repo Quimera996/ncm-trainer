@@ -10,6 +10,11 @@ header is the path plus "\\n" in the 32k BPE, dropped for `header_drop` of the f
 English document is `EOS text EOS` without a header. A sequence may start at a "cut": just after the EOS that
 starts a file, so its r_0 (the real preceding token) is that EOS.
 
+**Exactly one EOS before every repo / document**, wherever it lands. Mid-sequence the separator is its first token
+(the EOS before it ends the previous doc, which the doc mask hides). At a sequence start the separator is not
+emitted as a token: it becomes the sequence's r_0 (which belongs to the first doc), and the tokens begin with the
+doc's first real token (path header or text).
+
 **The repo cap**: an item longer than `cap_tokens` is cut into consecutive units of at most `length` tokens (each
 ending at a cut when one lies in its last `cut_window` tokens); a seeded subset of units (per pass) is kept, at most
 `cap_tokens` in all, in Rails order. Each run of consecutive kept units is its own piece with its own doc id, and its
@@ -54,6 +59,7 @@ class Piece:
     doc: int
     prev: int  # the real token before tokens[0]
     cuts: np.ndarray  # int64, sorted, in (0, len): where a sequence may start (just after a file's EOS)
+    start: bool = False  # tokens[0] is the doc's separator EOS (offset 0 of its layout): its true start
 
     def __len__(self) -> int:
         return len(self.tokens)
@@ -61,10 +67,17 @@ class Piece:
     def split(self, k: int) -> tuple[Piece, Piece]:
         i = int(np.searchsorted(self.cuts, k, side="left"))
         j = int(np.searchsorted(self.cuts, k, side="right"))
-        head = Piece(self.tokens[:k], self.doc, self.prev, self.cuts[:i])
-        prev = self.prev if k == 0 else int(self.tokens[k - 1])  # k == 0: nothing moves, the piece keeps its prev
-        tail = Piece(self.tokens[k:], self.doc, prev, self.cuts[j:] - k)
+        head = Piece(self.tokens[:k], self.doc, self.prev, self.cuts[:i], self.start)
+        if k == 0:  # nothing moves: the piece stays as it is
+            return head, self
+        tail = Piece(self.tokens[k:], self.doc, int(self.tokens[k - 1]), self.cuts[j:] - k)
         return head, tail
+
+    def without_separator(self) -> Piece:
+        """A true start at a sequence start: its separator EOS becomes the sequence's r_0 instead of a token, so the
+        doc sees exactly one EOS before its first real token (as it does when it starts mid-sequence)."""
+        cuts = self.cuts[self.cuts > 1] - 1
+        return Piece(self.tokens[1:], self.doc, int(self.tokens[0]), cuts)
 
     def last_cut(self, lo: int, hi: int) -> int | None:
         """The largest cut c with max(lo, 1) <= c <= hi, or None."""
@@ -101,6 +114,7 @@ class PackStats:
     near_cuts: int = 0  # fillers moved the cut toward a file start, not onto it
     plain_cuts: int = 0  # cut where the sequence ends
     filler_pieces: int = 0
+    separators_as_r0: int = 0  # true starts at a sequence start: their separator is r_0, not a token
 
 
 class SequencePacker:
@@ -119,6 +133,7 @@ class SequencePacker:
         self.seg_prevs: list[int] = []
         self.prev: int | None = None
         self.stats = PackStats()
+        self.folded = False  # the sequence being filled began with a separator folded into its r_0
 
     def add(self, piece: Piece) -> Iterator[PackedSequence]:
         if len(piece) == 0:
@@ -131,11 +146,13 @@ class SequencePacker:
     def finish(self) -> Iterator[PackedSequence]:
         while self.queue:
             yield from self._step()
-        self.stats.dropped_tail_tokens += self.fill
+        if self.fill:  # the last, partial sequence is dropped, with the separator folded into its r_0
+            self.stats.dropped_tail_tokens += self.fill + int(self.folded)
+            self.stats.separators_as_r0 -= int(self.folded)
         self._reset()
 
     def _reset(self) -> None:
-        self.parts, self.fill, self.prev = [], 0, None
+        self.parts, self.fill, self.prev, self.folded = [], 0, None, False
         self.seg_starts, self.seg_docs, self.seg_prevs = [], [], []
 
     def _place(self, piece: Piece) -> None:
@@ -172,6 +189,10 @@ class SequencePacker:
         return cuts
 
     def _step(self) -> Iterator[PackedSequence]:
+        if self.fill == 0 and self.queue[0].start and len(self.queue[0]) > 1:
+            self.queue[0] = self.queue[0].without_separator()
+            self.stats.separators_as_r0 += 1
+            self.folded = True
         piece = self.queue[0]
         free = self.length - self.fill
         if len(piece) <= free:
@@ -324,4 +345,4 @@ def run_piece(tokens: np.ndarray, cuts: np.ndarray, start: int, end: int, doc: i
     inner = cuts[(cuts > start) & (cuts < end)] - start
     prev = eos if start == 0 else int(tokens[start - 1])
     part = tokens if (start, end) == (0, len(tokens)) else tokens[start:end].copy()
-    return Piece(part, doc, prev, inner.astype(np.int64))
+    return Piece(part, doc, prev, inner.astype(np.int64), start == 0)

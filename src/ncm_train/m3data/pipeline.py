@@ -534,7 +534,8 @@ def _pass_manifest(state: PassState, record: dict, fingerprint: str, parts: list
                         "start; prev = the real token before the run (EOS at a doc start)",
             "docs": "docs.parquet: doc_id, kind (repo / repo-capped / doc), group, primary language, tokens, files",
             "layout": "per repo: EOS, then per file [path header = path + newline] tokens EOS (one EOS between files, "
-                      "EOS EOS between repos); per English document: EOS text EOS",
+                      "EOS EOS between repos); per English document: EOS text EOS. A repo / document that starts a "
+                      "sequence has its separator EOS as r_0, not as a token: every doc sees exactly one EOS first",
         },
         "fingerprint": fingerprint,
         "code_sha256": record["code_sha256"],
@@ -563,5 +564,6 @@ def _pass_manifest(state: PassState, record: dict, fingerprint: str, parts: list
         "near_cuts": stats.near_cuts,
         "plain_cuts": stats.plain_cuts,
         "filler_pieces": stats.filler_pieces,
+        "separators_as_r0": stats.separators_as_r0,  # sequences x seq_len + these + dropped_tail = tokens fed
         "parts": parts,
     }

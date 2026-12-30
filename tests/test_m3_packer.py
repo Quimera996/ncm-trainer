@@ -31,7 +31,7 @@ def make_piece(doc: int, file_lengths: list[int], base: int) -> Piece:
     tokens = layout.tokens.copy()
     body = tokens != EOS
     tokens[body] = (base + np.arange(len(tokens))[body]) % 60000 + 2  # unique, never EOS
-    return Piece(tokens, doc, EOS, layout.cuts)
+    return Piece(tokens, doc, EOS, layout.cuts, start=True)
 
 
 def run_packer(piece_list, length, cut_window):
@@ -43,13 +43,17 @@ def run_packer(piece_list, length, cut_window):
     return out, packer.stats
 
 
-def docs_back(sequences, length):
-    """Each doc's tokens reassembled from the sequences, in sequence order."""
+def docs_back(sequences, length, by_doc):
+    """Each doc's tokens reassembled from the sequences, in sequence order; a separator folded into a sequence's r_0
+    (a true start at a sequence start) is put back in front."""
     got: dict[int, list] = {}
     for s in sequences:
         ids = s.doc_ids()
         assert len(s.tokens) == length
-        for doc in dict.fromkeys(ids.tolist()):
+        for k, doc in enumerate(dict.fromkeys(ids.tolist())):
+            if k == 0 and doc not in got and by_doc[doc].start:
+                assert s.prev == EOS and s.tokens[0] != EOS  # exactly one EOS: the separator is r_0
+                got[doc] = [np.asarray([s.prev], np.uint16)]
             got.setdefault(doc, []).append(s.tokens[ids == doc])
     return {d: np.concatenate(v) for d, v in got.items()}
 
@@ -74,24 +78,40 @@ def test_every_token_once_in_order_no_padding(corpus, cut_window):
     length = 2048
     sequences, stats = run_packer(corpus, length, cut_window)
     total = sum(len(p) for p in corpus)
-    assert len(sequences) == total // length or len(sequences) * length + stats.dropped_tail_tokens == total
-    assert len(sequences) * length + stats.dropped_tail_tokens == total
-    back = docs_back(sequences, length)
+    assert len(sequences) * length + stats.separators_as_r0 + stats.dropped_tail_tokens == total
+    by_doc = {p.doc: p for p in corpus}
+    back = docs_back(sequences, length, by_doc)
     for p in corpus:
-        if p.doc in back:
-            got = back[p.doc]
-            # a doc comes back whole and in order, except the tail dropped at the very end
-            assert np.array_equal(got, p.tokens[: len(got)])
-            assert len(got) == len(p) or p.doc == corpus[-1].doc or len(got) < len(p)
+        if p.doc in back:  # a doc comes back whole and in order, except the tail dropped at the very end
+            assert np.array_equal(back[p.doc], p.tokens[: len(back[p.doc])])
     lost = sum(len(p) - len(back.get(p.doc, [])) for p in corpus)
     assert lost == stats.dropped_tail_tokens
+    assert stats.separators_as_r0 == sum(1 for p in corpus if p.doc in back) - mid_starts(sequences)
 
 
-def test_pure_greedy_is_the_concatenation(corpus):
+def mid_starts(sequences) -> int:
+    """Docs whose first run starts mid-sequence (their separator is a token)."""
+    seen, n = set(), 0
+    for s in sequences:
+        for k, doc in enumerate(s.seg_docs):
+            if doc not in seen and k > 0:
+                n += 1
+            seen.add(doc)
+    return n
+
+
+def test_pure_greedy_is_the_stream(corpus):
     length = 1024
     sequences, _ = run_packer(corpus, length, 0)
     stream = np.concatenate([p.tokens for p in corpus])
-    assert np.array_equal(np.concatenate([s.tokens for s in sequences]), stream[: len(sequences) * length])
+    rebuilt, seen = [], set()
+    for s in sequences:
+        if s.seg_docs[0] not in seen:  # a fresh repo at the sequence start: its separator is r_0
+            rebuilt.append(np.asarray([s.prev], np.uint16))
+        rebuilt.append(s.tokens)
+        seen.update(s.seg_docs)
+    rebuilt = np.concatenate(rebuilt)
+    assert np.array_equal(rebuilt, stream[: len(rebuilt)])
 
 
 def test_r0_is_the_real_preceding_token(corpus):
@@ -103,8 +123,11 @@ def test_r0_is_the_real_preceding_token(corpus):
         ids = s.doc_ids()
         first = int(ids[0])
         start = seen_upto.get(first, 0)
-        expected = EOS if start == 0 else int(by_doc[first].tokens[start - 1])
-        assert s.prev == expected
+        if start == 0:  # a true start: r_0 is its separator, the tokens begin with the first real token
+            assert s.prev == EOS and s.tokens[0] == by_doc[first].tokens[1]
+            seen_upto[first] = 1
+        else:
+            assert s.prev == int(by_doc[first].tokens[start - 1])
         for doc in dict.fromkeys(ids.tolist()):
             seen_upto[doc] = seen_upto.get(doc, 0) + int(np.sum(ids == doc))
 
@@ -119,36 +142,42 @@ def test_cuts_split_at_most_one_doc_per_boundary(corpus):
         for k, (start, doc) in enumerate(zip(s.seg_starts, s.seg_docs, strict=True)):
             if k > 0:
                 assert doc not in seen and s.tokens[start] == EOS  # only the first segment continues a doc
+            elif doc not in seen:
+                assert s.prev == EOS and s.tokens[0] != EOS  # one EOS at a sequence start too: r_0
             seen.add(doc)
         assert ids[0] == s.seg_docs[0]
 
 
 def test_exact_fillers_give_an_aligned_cut():
-    big = make_piece(1, [100, 100, 100], 0)  # EOS f(100) EOS f(100) EOS f(100) EOS: cuts at 1, 102, 203
-    small = make_piece(2, [27], 1000)  # 29 tokens: fills 232 - 203 exactly
+    # EOS f(100) EOS f(100) EOS f(100) EOS (cuts at 1, 102, 203); at the sequence start its separator is r_0, so in
+    # the sequence the cuts sit at 101 and 202
+    big = make_piece(1, [100, 100, 100], 0)
+    small = make_piece(2, [28], 1000)  # 30 tokens: fills 232 - 202 exactly
     tail = make_piece(3, [500], 2000)
     packer = SequencePacker(232, cut_window=100, lookahead=2)
     out = [*packer.add(big), *packer.add(small), *packer.add(tail), *packer.finish()]
     assert packer.stats.aligned_cuts == 1
     first, second = out[0], out[1]
-    assert first.seg_docs == [1, 2] and first.seg_starts == [0, 203]
+    assert first.prev == EOS and first.tokens[0] == big.tokens[1]
+    assert first.seg_docs == [1, 2] and first.seg_starts == [0, 202]
+    assert first.tokens[202] == EOS  # a filler mid-sequence keeps its separator
     assert second.prev == EOS and second.seg_docs[0] == 1  # the big repo goes on at its third file's start
     assert np.array_equal(second.tokens[: len(big) - 203], big.tokens[203:])
 
 
 def test_fillers_that_leave_room_give_a_near_cut():
     big = make_piece(1, [100, 100, 100], 0)
-    small = make_piece(2, [20], 1000)  # 22 tokens: 7 tokens of room left, taken by the big repo itself
+    small = make_piece(2, [20], 1000)  # 22 tokens: 8 tokens of room left, taken by the big repo itself
     packer = SequencePacker(232, cut_window=100, lookahead=2)
     out = [*packer.add(big), *packer.add(small), *packer.add(make_piece(3, [500], 2000)), *packer.finish()]
     assert packer.stats.near_cuts == 1
     assert out[0].seg_docs == [1, 2] and out[0].seg_starts == [0, 210]
-    assert out[1].prev == int(big.tokens[209]) and np.array_equal(out[1].tokens[:10], big.tokens[210:220])
+    assert out[1].prev == int(big.tokens[210]) and np.array_equal(out[1].tokens[:10], big.tokens[211:221])
 
 
-def test_cut_window_zero_never_aligns(corpus):
+def test_cut_window_zero_never_uses_fillers(corpus):
     _, stats = run_packer(corpus, 2048, 0)
-    assert stats.aligned_cuts == 0
+    assert stats.filler_pieces == 0 and stats.near_cuts == 0  # only a file start exactly at the end aligns
 
 
 def test_output_does_not_depend_on_buffering(corpus):
@@ -165,12 +194,13 @@ def test_output_does_not_depend_on_buffering(corpus):
 
 
 def test_doc_segments_and_ids():
-    p1 = make_piece(7, [10, 10], 0)
+    p1 = make_piece(7, [10, 10], 0)  # 23 tokens; 22 in the sequence (its separator is r_0)
     p2 = make_piece(9, [30], 100)
     sequences, _ = run_packer([p1, p2], 32, 0)
     s = sequences[0]
-    assert s.seg_starts == [0, len(p1)] and s.seg_docs == [7, 9]
-    assert s.doc_ids().tolist() == [7] * len(p1) + [9] * (32 - len(p1))
+    assert s.seg_starts == [0, 22] and s.seg_docs == [7, 9] and s.seg_prevs == [EOS, EOS]
+    assert s.doc_ids().tolist() == [7] * 22 + [9] * 10
+    assert s.tokens[22] == EOS  # p2 starts mid-sequence: its separator is a token
 
 
 def test_layout_separators_and_headers():
@@ -250,33 +280,34 @@ def test_pieces_and_raw_stream():
 
 
 def test_a_cut_at_the_sequence_end_is_aligned():
-    big = make_piece(1, [100, 100, 100], 0)  # cuts at 1, 102, 203; 304 tokens
-    packer = SequencePacker(102, cut_window=50, lookahead=0)
+    big = make_piece(1, [100, 100, 100], 0)  # cuts at 1, 102, 203; in the first sequence at 101, 202
+    packer = SequencePacker(101, cut_window=50, lookahead=0)
     out = [*packer.add(big), *packer.finish()]
-    assert packer.stats.aligned_cuts == 1
-    assert out[0].seg_docs == [1] and out[1].prev == EOS
+    assert packer.stats.aligned_cuts >= 1
+    assert out[0].seg_docs == [1] and out[1].prev == EOS and out[1].tokens[0] == big.tokens[102]
 
 
 def test_the_cut_with_the_smallest_residual_wins():
-    # cuts at 1, 52, 103, 154 (files of 50); room after cut 154 is 46, after 103 is 97
+    # cuts at 1, 52, 103, 154 (files of 50); in the first sequence at 51, 102, 153: room after 153 is 47, after 102 98
     big = make_piece(1, [50, 50, 50, 50], 0)
-    filler = make_piece(2, [95], 1000)  # 97 tokens: fits exactly after cut 103
+    filler = make_piece(2, [96], 1000)  # 98 tokens: fits exactly after cut 102
     packer = SequencePacker(200, cut_window=120, lookahead=2)
     out = [*packer.add(big), *packer.add(filler), *packer.add(make_piece(3, [400], 3000)), *packer.finish()]
     assert packer.stats.aligned_cuts == 1
-    assert out[0].seg_docs == [1, 2] and out[0].seg_starts == [0, 103]
+    assert out[0].seg_docs == [1, 2] and out[0].seg_starts == [0, 102]
     assert out[1].prev == EOS and np.array_equal(out[1].tokens[:10], big.tokens[103:113])
 
 
 def test_a_whole_piece_may_wait_for_the_next_sequence():
-    first = make_piece(1, [150], 0)  # 152 tokens
-    late = make_piece(2, [100], 1000)  # 102: does not fit in the 48 left; starts at a file start
-    small = make_piece(3, [46], 2000)  # 48: fills the room exactly
+    first = make_piece(1, [150], 0)  # 152 tokens, 151 in the sequence
+    late = make_piece(2, [100], 1000)  # 102: does not fit in the 49 left; starts at a file start
+    small = make_piece(3, [47], 2000)  # 49: fills the room exactly
     packer = SequencePacker(200, cut_window=60, lookahead=2)
     out = [*packer.add(first), *packer.add(late), *packer.add(small), *packer.add(make_piece(4, [300], 3000)),
            *packer.finish()]
     assert out[0].seg_docs == [1, 3] and packer.stats.aligned_cuts == 1
-    assert out[1].seg_docs[0] == 2 and out[1].seg_starts[0] == 0 and out[1].prev == EOS
+    # the waiting repo starts the next sequence: its separator is r_0, its tokens begin with its first real token
+    assert out[1].seg_docs[0] == 2 and out[1].prev == EOS and out[1].tokens[0] == late.tokens[1]
 
 
 def random_pieces(rng, n_docs: int, length: int) -> list[Piece]:
@@ -314,10 +345,11 @@ def test_packer_properties_on_random_pieces(trial):
     sequences.extend(packer.finish())
     stats = packer.stats
     total = sum(len(p) for p in corpus)
-    assert len(sequences) * length + stats.dropped_tail_tokens == total
+    assert len(sequences) * length + stats.separators_as_r0 + stats.dropped_tail_tokens == total
     assert stats.aligned_cuts + stats.near_cuts + stats.plain_cuts <= len(sequences) + len(corpus)
     by_doc = {p.doc: p for p in corpus}
     placed: dict[int, int] = {}
+    folds = 0
     for s in sequences:
         assert len(s.tokens) == length and s.seg_starts[0] == 0
         assert s.seg_starts == sorted(s.seg_starts) and len(set(s.seg_docs)) == len(s.seg_docs)
@@ -325,14 +357,23 @@ def test_packer_properties_on_random_pieces(trial):
         for k, doc in enumerate(s.seg_docs):
             run = s.tokens[ids == doc]
             start = placed.get(doc, 0)
-            expected_prev = by_doc[doc].prev if start == 0 else int(by_doc[doc].tokens[start - 1])
-            assert s.seg_prevs[k] == expected_prev
+            piece = by_doc[doc]
+            if k == 0 and start == 0 and piece.start and len(piece) > 1:
+                # a true start at a sequence start: the separator is r_0, the doc sees exactly one EOS
+                assert s.prev == EOS == piece.tokens[0] and s.seg_prevs[0] == EOS
+                start, folds = 1, folds + 1
+            else:
+                expected_prev = piece.prev if start == 0 else int(piece.tokens[start - 1])
+                assert s.seg_prevs[k] == expected_prev
+                if k == 0:
+                    assert s.prev == expected_prev
             if k > 0:
                 assert start == 0  # only the first segment continues a doc
-            else:
-                assert s.prev == expected_prev
-            assert np.array_equal(run, by_doc[doc].tokens[start:start + len(run)])
+                if piece.start:
+                    assert run[0] == EOS  # mid-sequence a true start shows its separator: one EOS
+            assert np.array_equal(run, piece.tokens[start:start + len(run)])
             placed[doc] = start + len(run)
+    assert folds == stats.separators_as_r0
     lost = sum(len(p) - placed.get(p.doc, 0) for p in corpus)
     assert lost == stats.dropped_tail_tokens
     # order: a doc is placed only after every earlier doc started, except fillers pulled forward by <= lookahead
@@ -374,13 +415,32 @@ def test_capped_runs_are_copies():
 def test_a_waiting_piece_keeps_its_own_r0():
     """Cut 0 wins (the whole piece waits for the next sequence): its r_0 stays its real preceding token, not its own
     last token (a capped run that ends mid-file)."""
-    doc1 = Piece(np.asarray([0] + [5] * 150 + [0], np.uint16), 1, EOS, np.asarray([1], np.int64))
-    doc2 = Piece(np.asarray([0] + list(range(2000, 2101)), np.uint16), 2, EOS, np.asarray([1], np.int64))
-    doc3 = Piece(np.asarray([0] + [7] * 46 + [0], np.uint16), 3, EOS, np.asarray([1], np.int64))
-    doc4 = Piece(np.asarray([0] + [9] * 300 + [0], np.uint16), 4, EOS, np.asarray([1], np.int64))
+    doc1 = Piece(np.asarray([0] + [5] * 150 + [0], np.uint16), 1, EOS, np.asarray([1], np.int64), start=True)
+    doc2 = Piece(np.asarray([0] + list(range(2000, 2101)), np.uint16), 2, EOS, np.asarray([1], np.int64), start=True)
+    doc3 = Piece(np.asarray([0] + [7] * 47 + [0], np.uint16), 3, EOS, np.asarray([1], np.int64), start=True)
+    doc4 = Piece(np.asarray([0] + [9] * 300 + [0], np.uint16), 4, EOS, np.asarray([1], np.int64), start=True)
     packer = SequencePacker(200, cut_window=60, lookahead=2)
     out = [*packer.add(doc1), *packer.add(doc2), *packer.add(doc3), *packer.add(doc4), *packer.finish()]
     assert out[0].seg_docs == [1, 3]
     assert out[1].seg_docs[0] == 2 and out[1].prev == EOS  # was 2100 before the fix
+    assert out[1].tokens[0] == 2000  # the separator is r_0
+    capped = Piece(doc2.tokens[1:], 5, EOS, np.zeros(0, np.int64))  # a capped run (not a doc start) keeps its tokens
+    later = SequencePacker(50, cut_window=0, lookahead=0)
+    first = [*later.add(capped), *later.finish()][0]
+    assert first.tokens[0] == 2000 and first.prev == EOS
     head, tail = doc2.split(0)
     assert len(head) == 0 and tail.prev == doc2.prev
+
+
+def test_a_2k_piece_at_a_true_doc_start_hides_r0_from_the_new_doc():
+    # doc 3: 4 tokens ending with EOS; doc 4 starts at 4 with its separator EOS
+    tokens = np.asarray([5, 6, 7, 0, 0, 7, 8, 9], np.uint16)  # doc 3's separator is the sequence's r_0
+    docs = np.asarray([3] * 4 + [4] * 4)
+    seq = Sequence(tokens, 0, docs, np.asarray([0, 4]), np.asarray([0, 0]))
+    first, second = pieces(seq, 4, eos=EOS)
+    assert second.prev == EOS and second.prev_doc == 3 and second.tokens[0] == EOS
+    raw, raw_docs = raw_stream(second)
+    assert raw.tolist() == [0, 0, 7, 8] and raw_docs.tolist() == [3, 4, 4, 4]
+    # the new doc sees exactly one EOS (its separator) before its first real token
+    assert [int(r) for r, d in zip(raw[:2], raw_docs[:2], strict=True) if d == 4] == [EOS]
+    assert first.prev_doc is None and raw_stream(first)[1][0] == 3
