@@ -12,7 +12,7 @@ from m3fixtures import file_text, ruby_repo, tiny_tokenizer, tokenizer_record, w
 from ncm_train.m3data import packed as packed_mod
 from ncm_train.m3data.bpe import PathEncoder
 from ncm_train.m3data.order import pack_rank
-from ncm_train.m3data.packed import PackedPass, pieces
+from ncm_train.m3data.packed import PackedPass, pieces, raw_stream
 from ncm_train.m3data.pipeline import LanguageStream, PackConfig, PackError, merge_groups, pack
 from ncm_train.m3data.source import LocalSource
 from ncm_train.m3data.trainready import TrainReadySplit
@@ -80,7 +80,9 @@ def docs_text(directory, encoder) -> dict[int, bytes]:
     parts: dict[int, list] = {}
     for i in range(len(p)):
         s = p.sequence(i)
-        for doc in dict.fromkeys(s.doc_ids.tolist()):
+        for k, doc in enumerate(dict.fromkeys(s.doc_ids.tolist())):
+            if k == 0 and doc not in parts and s.tokens[0] != 0 and s.prev == 0 and s.seg_prevs[0] == 0:
+                parts[doc] = [np.asarray([s.prev], np.uint16)]  # a doc start: its separator is the sequence's r_0
             parts.setdefault(doc, []).append(s.tokens[s.doc_ids == doc])
     lengths = dict(zip(p.docs().column("doc_id").to_pylist(), p.docs().column("tokens").to_pylist(), strict=True))
     out = {}
@@ -165,10 +167,11 @@ def test_r0_is_the_real_preceding_token_of_its_doc(corpus, tmp_path, cap):
     for i in range(len(p)):
         s = p.sequence(i)
         first = int(s.doc_ids[0])
+        last_before = set(last)
         if first in last:
             assert s.prev == last[first]  # a continued doc: r_0 is its real preceding token
         elif kinds[first] != "repo-capped":
-            assert s.prev == 0 and s.tokens[0] == 0  # a true start: the separator EOS precedes and starts the doc
+            assert s.prev == 0 and s.tokens[0] != 0  # a true start: its separator is r_0, then its first real token
         for k, doc in enumerate(dict.fromkeys(s.doc_ids.tolist())):
             where = np.flatnonzero(s.doc_ids == doc)
             if k > 0:
@@ -179,11 +182,23 @@ def test_r0_is_the_real_preceding_token_of_its_doc(corpus, tmp_path, cap):
         # 2k pieces follow the same r_0 rule as the 8k start (the run's own prev at a run start)
         for k, piece in enumerate(pieces(s, 256)):
             start = 256 * k
+            raw, raw_docs = raw_stream(piece)
             if k and s.doc_ids[start - 1] == s.doc_ids[start]:
-                assert piece.prev == s.tokens[start - 1]
+                assert piece.prev == s.tokens[start - 1] and raw_docs[0] == piece.doc_ids[0]
             elif k:
                 k_run = list(s.seg_starts).index(start)
                 assert piece.prev == s.seg_prevs[k_run]
+                if s.tokens[start] == 0 and piece.prev == 0:  # a true doc start: r_0 stays with the previous doc
+                    assert raw_docs[0] == s.doc_ids[start - 1]
+            # every doc that starts in the piece sees exactly one EOS before its first real token
+            # (raw positions up to its first real token, inside its doc)
+            for j in range(1, 255):
+                if piece.doc_ids[j] != piece.doc_ids[j - 1] and kinds[int(piece.doc_ids[j])] != "repo-capped":
+                    visible = [raw[q] for q in range(j + 2) if raw_docs[q] == piece.doc_ids[j]]
+                    assert visible == [0]
+        if first not in last_before and kinds[first] != "repo-capped":  # an 8k sequence that starts a doc
+            raw, raw_docs = raw_stream(s)
+            assert [raw[q] for q in range(1) if raw_docs[q] == first] == [0] and s.tokens[0] != 0
 
 
 def expected_repo_text(split: str, repo: str) -> bytes:
