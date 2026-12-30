@@ -1,0 +1,23 @@
+# M3a pilot generator (ncm-repo), the model block only: the training config (chunk 5) takes it as its `model` block.
+# One transformer over the token-causal raw stream plus the code blocks of all 64 windows of an 8k sequence (16 at
+# 2k). Design: ncm-m2-internal research/m3-trainer-design.md, sections 2 and 5. Code: src/ncm_train/repo_model.py.
+# Parameters (tests/test_repo_model.py counts them on the 32k compressor): blocks 252M, context embedding 34M,
+# heads and input 5.1M, generator ~291M;
+# with the 32k compressor (55M built from configs/ruby/compressor.yaml at 32k; the design estimated 46M) ~0.35B.
+# Fixed by the architecture, not set here: level 0 from r_ctx_end, RoPE, level encoding, the context embedding
+# (32,768 x 1024, from the compressor's token embedding through the input projection), block-diagonal levels.
+model:
+  arch: ncm-repo
+  positions: baseline               # baseline (ctx_end + 1 + i) or centres; the position A/B on M3a decides
+  n_layer: 20
+  n_head: 16                        # head 64
+  n_embd: 1024
+  bias: true
+  dropout: 0.0                      # residual and MLP dropout: none in pretraining (design decision 9)
+  attention_dropout: 0.0            # dense attention only; FlexAttention has no attention dropout
+  vocab_size: [4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096, 4096]   # levels 1..11 (0-based)
+  rope_base: 100000
+  use_qk_norm: true
+  tie_heads_to_codebook: true
+  tie_heads_learn_scale: true
+  flex_block_size: 128

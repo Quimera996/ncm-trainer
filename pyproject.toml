@@ -57,4 +57,4 @@ extend-exclude = ["vendor", "data", "runs", "artifacts"]
 select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["ncm_train", "conftest", "modal_plan", "modal_app"]
+known-first-party = ["ncm_train", "conftest", "repo_helpers", "modal_plan", "modal_app"]
