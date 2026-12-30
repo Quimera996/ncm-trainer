@@ -1,5 +1,5 @@
 """Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark |
-continue | continue-eval | ruby-eval`.
+continue | continue-eval | ruby-eval | m3-read | m3-pack`.
 
 Training also runs as several processes on the GPUs of one machine:
 `torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`."""
@@ -196,11 +196,20 @@ def build_parser() -> argparse.ArgumentParser:
     from ncm_train.ruby_eval.cli import add_parser as add_ruby_eval
 
     add_ruby_eval(commands)
+
+    from ncm_train.m3data.cli import add_parser as add_m3data
+
+    add_m3data(commands)
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.command in ("m3-read", "m3-pack"):  # data only: no torch, no process group
+        from ncm_train.m3data.cli import run as run_m3data
+
+        run_m3data(args)
+        return
     from ncm_train.distributed import launch_environment, launched_world_size, quiet_other_processes, shutdown
 
     try:

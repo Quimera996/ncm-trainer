@@ -23,8 +23,15 @@ Issues = "https://github.com/Quimera996/ncm-trainer/issues"
 [project.scripts]
 ncm-train = "ncm_train.cli:main"
 
+[project.optional-dependencies]
+# `ncm-train m3-read` / `m3-pack` (M3 data): the train-ready index files are parquet
+pack = [
+    "pyarrow>=15",
+]
+
 [dependency-groups]
 dev = [
+    "pyarrow>=15",
     "pytest>=8",
     "ruff>=0.6",
 ]
@@ -57,4 +64,4 @@ extend-exclude = ["vendor", "data", "runs", "artifacts"]
 select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["ncm_train", "conftest", "modal_plan", "modal_app"]
+known-first-party = ["ncm_train", "conftest", "m3fixtures", "modal_plan", "modal_app"]
