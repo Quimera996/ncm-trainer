@@ -101,7 +101,7 @@ def test_a_target_padded_like_a_files_last_window_is_what_the_compressor_saw(dat
         (lambda p, t, k, w: (p[:1] + [list(range(2, 3 + WINDOW))], t, k, w), "prompts longer than the window"),
         (lambda p, t, k, w: (p, t[:1] + [list(range(2, 2 + WINDOW))], k, w), "targets longer than 15 tokens"),
         (lambda p, t, k, w: (p[:1] + [[]], t, k, w), "empty prompts"),
-        (lambda p, t, k, w: (p, t, [0, 3], w), "kinds other than"),
+        (lambda p, t, k, w: (p, t, [0, 4], w), "kinds other than"),
         (lambda p, t, k, w: (p, t, k, [0.0, 0.0]), "not all 0"),
         (lambda p, t, k, w: (p, t, k, [1.0, -1.0]), ">= 0"),
         (lambda p, t, k, w: (p, [[4, EOS], [5]], k, w), "target of pair 0 holds 0"),
