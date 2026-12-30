@@ -1,5 +1,5 @@
 """Command line: `ncm-train tokenizer | generator | evaluate | export | check | generate | encode-codes | benchmark |
-continue | continue-eval | ruby-eval | m3-read | m3-pack`.
+continue | continue-eval | compressor-gate | ruby-eval | m3-read | m3-pack`.
 
 Training also runs as several processes on the GPUs of one machine:
 `torchrun --standalone --nproc_per_node=N -m ncm_train.cli tokenizer|generator ...`."""
@@ -201,6 +201,27 @@ def build_parser() -> argparse.ArgumentParser:
     cont_eval.add_argument("--out", help="also write the numbers as JSON")
     cont_eval.add_argument("overrides", nargs="*", help="config overrides")
 
+    gate = commands.add_parser(
+        "compressor-gate", help="reconstruct whole held-out files with a compressor export, window by window as its "
+                                "training cut them, and score the text: byte and character accuracy, exact files, "
+                                "Prism parse rate of the originals and the reconstructions (src/ncm_train/"
+                                "compressor_gate.py)")
+    gate.add_argument("--export", required=True, help="compressor export directory (tokenizer.pt and its BPE files)")
+    gate.add_argument("--files", required=True, help="JSON lines, one held-out file per line: id, path, text")
+    gate.add_argument("--layout", required=True, choices=["file-pad", "packed"],
+                      help="how training cut windows: file-pad (M2: each file from its first token, padded) or "
+                           "packed (M3: EOS, path header, file, EOS, one stream)")
+    gate.add_argument("--no-headers", action="store_true", help="packed layout without the path headers")
+    gate.add_argument("--baseline", help="the M2 result (--out of a run on the same files): adds the gate verdict")
+    gate.add_argument("--no-parse", action="store_true", help="skip the Prism parse (no Ruby needed)")
+    gate.add_argument("--no-levels", action="store_true", help="skip the accuracy per decoded level prefix")
+    gate.add_argument("--limit", type=int, default=0, help="only the first N files (0 = all)")
+    gate.add_argument("--batch-size", type=int, default=16, help="windows per forward (64: ~3.3 GB at 32k on CPU)")
+    gate.add_argument("--device", default="auto")
+    gate.add_argument("--ruby", default="ruby", help="the Ruby binary (>= 3.4, with Prism)")
+    gate.add_argument("--out", help="write the summary as JSON")
+    gate.add_argument("--per-file", help="write one JSON line per file (scores, no text)")
+
     from ncm_train.ruby_eval.cli import add_parser as add_ruby_eval
 
     add_ruby_eval(commands)
@@ -344,6 +365,8 @@ def _run(args: argparse.Namespace) -> None:
         print(json.dumps(result, indent=2), flush=True)
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    elif args.command == "compressor-gate":
+        _compressor_gate(args)
     elif args.command == "ruby-eval":
         from ncm_train.ruby_eval.cli import run as run_ruby_eval
 
@@ -376,6 +399,30 @@ def _run(args: argparse.Namespace) -> None:
         print(format_report(result))
         if args.out:
             write_report(result, args.out)
+
+
+def _compressor_gate(args: argparse.Namespace) -> None:
+    from ncm_train.compressor_gate import gate_verdict, read_files, render, run_gate
+
+    try:
+        files = read_files(args.files)
+        if args.limit:
+            files = files[: args.limit]
+        baseline = json.loads(Path(args.baseline).read_text()) if args.baseline else None
+        summary, records = run_gate(args.export, files, args.layout, headers=not args.no_headers, device=args.device,
+                                    batch_size=args.batch_size, per_level=not args.no_levels, parse=not args.no_parse,
+                                    ruby=args.ruby, log=lambda line: print(line, file=sys.stderr, flush=True))
+        if baseline is not None:
+            summary["verdict"] = gate_verdict(summary, baseline)
+    except (FileNotFoundError, ValueError) as error:
+        raise SystemExit(f"ncm-train compressor-gate: {error}") from error
+    print(render(summary), flush=True)
+    if args.out:
+        Path(args.out).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    if args.per_file:
+        with open(args.per_file, "w", encoding="utf-8") as fh:
+            for record in records:
+                fh.write(json.dumps(record) + "\n")
 
 
 def completion_line(record: dict) -> str:

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-from ncm_train.data import open_windows
+from ncm_train.data import open_window_set
 from ncm_train.distributed import synchronize_codebook_hits, use_distributed_restart
 from ncm_train.evaluation import tokenizer_metrics
 from ncm_train.initialization import init_tokenizer
@@ -121,8 +121,9 @@ class TokenizerTrainer(Trainer):
         init_tokenizer(self.model, str(config.train.init))
         self.model.to(self.device)
         self.positions_per_window = int(self.model.context_length)
-        self.train_windows = open_windows(config.data, "train", self.positions_per_window)
-        self.valid_windows = open_windows(config.data, "valid", self.positions_per_window)
+        # the .bin files, or the M3 packed output with data.packed (ncm_train/packed_windows.py)
+        self.train_windows = open_window_set(config.data, "train", self.positions_per_window)
+        self.valid_windows = open_window_set(config.data, "valid", self.positions_per_window)
         pad = config.data.pad_token_id
         # Pad positions are no reconstruction targets (train.ignore_pad_in_loss) and no text to score.
         self.ignore_token_id = int(pad) if config.train.ignore_pad_in_loss and pad is not None else None

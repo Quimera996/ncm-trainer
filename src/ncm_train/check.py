@@ -17,7 +17,7 @@ from omegaconf import OmegaConf
 
 from ncm_train.checkpoint import load_checkpoint
 from ncm_train.conditioning import is_continuation_model, require_supported
-from ncm_train.data import open_windows
+from ncm_train.data import open_window_set, open_windows
 from ncm_train.evaluation import generator_metrics, stored_utilization, tokenizer_metrics
 from ncm_train.export import (
     FINGERPRINT_KEY,
@@ -65,7 +65,7 @@ def run_check(checkpoint_dir: str | Path, data_config, *, device: str = "auto", 
     checkpoint_dir = Path(checkpoint_dir)
     torch_device = pick_device(device)
     vqvae, _, fingerprint = load_frozen_tokenizer(checkpoint_dir / TOKENIZER_FILE, torch_device)
-    windows = open_windows(data_config, "valid", int(vqvae.context_length))
+    windows = open_window_set(data_config, "valid", int(vqvae.context_length))  # .bin files or data.packed
     generator_windows_set = windows
     if windows.spec.mode == "story_start" and windows.spec.short_stories == "pad":
         full_only = OmegaConf.merge(data_config, {"window": {"short_stories": "skip"}})
