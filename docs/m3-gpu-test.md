@@ -208,6 +208,8 @@ Bench variants (`configs/m3/bench.yaml`):
 - Out of memory is a result (m3-2k-b1-off is expected to be tight at ~27 GB; m3-8k-b1-selective may not fit).
 - One step again: `run_all.sh ... --only runtime` (names in the table). Results append; the summary takes the last
   record of each variant.
+- Split kernel check: run `scripts/m3_gpu_test/split_check.py` once under `compute-sanitizer --tool memcheck` (command
+  in its docstring), then rerun the bench and gradcheck of m3-2k-b1-split and m3-8k-b1-split-full.
 
 ## 6. Results
 
