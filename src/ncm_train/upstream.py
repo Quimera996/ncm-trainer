@@ -152,8 +152,10 @@ def build_vqvae(vqvae_config) -> torch.nn.Module:
 def build_generator(vqvae: torch.nn.Module, model_config) -> torch.nn.Module:
     """Build upstream `NextConceptTransformer` on a tokenizer whose weights are already loaded.
 
-    Heads tied to the codebooks copy them at construction, so the tokenizer must be loaded first and
-    must already sit on the device the generator will be moved to.
+    Heads tied to the codebooks copy them at construction (as buffers that move with the generator),
+    so the tokenizer must be loaded first. The constructor makes its own weights on the CPU; with
+    `ctx_encoder.init_from_vqvae` it multiplies them with the tokenizer's, so the tokenizer must then
+    be on the CPU (NcmRepoModel does this).
     """
     use_upstream()
     from models.next_concept import NextConceptTransformer

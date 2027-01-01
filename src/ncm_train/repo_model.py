@@ -149,7 +149,11 @@ class NcmRepoModel(torch.nn.Module):
         # Upstream's constructor mixes the compressor's weights with its own new, CPU-made ones (the context
         # embedding's init_from_vqvae): it is built with the compressor on the CPU, which is then put back.
         # (A meta compressor, for counting parameters, stays where it is: meta tensors cannot move.)
-        vqvae_device = next(vqvae.parameters()).device
+        devices = {tensor.device for tensor in [*vqvae.parameters(), *vqvae.buffers()]}
+        if len(devices) > 1:
+            raise ValueError(f"The compressor is split across devices ({', '.join(sorted(map(str, devices)))}): "
+                             f"put all of it on one device")
+        vqvae_device = next(iter(devices), torch.device("cpu"))
         move = vqvae_device.type not in ("cpu", "meta")
         if move:
             vqvae.to("cpu")

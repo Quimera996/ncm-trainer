@@ -382,11 +382,13 @@ def test_model_builds_on_a_compressor_on_the_gpu(device, monkeypatch):
     assert seen == [{"cpu"}]
     assert devices_of(vqvae) == {device}
     model.init_context_from_compressor()  # model on the CPU, compressor on the GPU
+    cpu_result = model.ctx_wte.weight.clone()
     model.to(device)
     model.init_context_from_compressor()
     projection = model.transformer.wte
     expected = vqvae.encoder.wte.weight @ projection.weight.t() + projection.bias
     assert torch.allclose(model.ctx_wte.weight, expected, atol=1e-5)
+    assert torch.allclose(cpu_result, expected.cpu(), atol=1e-4)
 
 
 @pytest.mark.parametrize("device", ACCELERATORS)
@@ -403,6 +405,13 @@ def test_compressor_goes_back_to_the_gpu_when_the_build_fails(device, monkeypatc
         build_repo_model(vqvae, tiny_model_block())
     assert seen == [{"cpu"}]
     assert devices_of(vqvae) == {device}
+
+
+def test_model_refuses_a_compressor_split_across_devices():
+    vqvae = vqvae_on("cpu")
+    vqvae.encoder.to("meta")
+    with pytest.raises(ValueError, match="split across devices"):
+        build_repo_model(vqvae, tiny_model_block())
 
 
 # --- model block -----------------------------------------------------------------------------------------------------
