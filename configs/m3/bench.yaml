@@ -17,6 +17,9 @@ data:
   train: [data/m3-packed/train]
   valid: [data/m3-packed/validation]
   verify: false                       # the loader's hashing is not what is measured
+  buffer_parts: 4                     # the manifests' minimum (training: 16): the bench's few updates read the
+                                      # parts of one group, so the host needs 4 parts, not 16, and they are
+                                      # all decompressed during the untimed warm-up updates
 train:
   phases:                             # the phase every variant runs (its first); 4 micro-batches per update
     - {name: bench, seq_len: 2048, steps: 1000, global_batch_size: 4, batch_size: 1, checkpointing: selective}
@@ -27,8 +30,8 @@ train:
   lr: {peak: 2.5e-4, floor: 2.5e-5, warmup_steps: 10, shape: wsd}
   optimizer: {weight_decay: 0.1}
 bench:
-  warmup_steps: 2
-  steps: 5
+  warmup_steps: 3                     # untimed: compile, and 12+ items from the 4 parts (usually all 4 loaded)
+  steps: 10
   variants:
     # M3, 2k: micro-batch 1 without checkpointing (decision 11: if it fits, ~-20 % of M3), selective, full, batch 2
     - {name: m3-2k-b1-off, overrides: [train.phases.0.checkpointing=off]}

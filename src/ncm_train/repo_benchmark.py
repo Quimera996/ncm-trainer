@@ -4,7 +4,9 @@ test").
 A bench config is an ncm-repo training config (configs/m3/bench.yaml) whose `bench.variants` each name a list of
 overrides (model file, sequence length, micro-batch, checkpointing, attention flex / split, compile). For every variant
 a trainer is built in a fresh run directory (nothing is saved or evaluated), its first phase is run for
-`bench.warmup_steps` + `bench.steps` updates, and per update it times, the device synchronised between the parts:
+`bench.warmup_steps` + `bench.steps` updates (the phase is cut to that many, later phases dropped: the
+trainer's data budget check sees only what the bench reads), and per update it times, the device synchronised
+between the parts:
 
     data      the host batch (packed sequences, pieces, corruption draws) and its copy to the device; prefetching is
               off here, so this is the loader's cost that prefetching hides in training (it must stay well below one
@@ -17,7 +19,11 @@ a trainer is built in a fresh run directory (nothing is saved or evaluated), its
 
 and reports per micro-step means (ms), the median update time, tokens/s, windows/s and sequences/s over the timed
 updates, the first update's time (with compile or FlexAttention it holds their compile time: `compile_s` = first update
-- median update), and the peak memory (CUDA: max allocated and reserved; CPU: the process's peak RSS).
+- median update), and the peak memory (CUDA: max allocated and reserved; CPU: the process's peak RSS). Also: every
+update's time (`update_times_s`, warm-up included), the median data time, `micro_step_ms` (the median update without
+its optimizer step and host batch, per micro-batch: what a training update of another accumulation repeats),
+`ema_ms` (one weight-EMA update in host memory, as the M3 configs train), and with compile dynamo's graph breaks,
+recompiles and eager frames (`benchmark._CompileCounts`).
 
 Each variant runs in its own Python process (`isolate`, the default), so a CUDA fault, a fragmented allocator or memory
 a failed variant leaked cannot spoil the variants after it; a variant whose process fails, runs out of memory or dies
@@ -26,7 +32,8 @@ gets a record with its error, and the others still run.
 `--check-grads` adds, per variant, the gradients of one micro-batch by the variant's path against the eager reference
 (FlexAttention on CUDA, the dense mask elsewhere; no compile, no checkpointing): `grad_max_rel` is the largest
 difference relative to each parameter's largest gradient. It is how compile, checkpointing and the split fallback are
-checked on the GPU."""
+checked on the GPU. A gradient check that fails (the eager reference runs without checkpointing, so at 8k or on a
+full-size model it may not fit) leaves the variant's timing in place and adds `grad_check_error`."""
 
 from __future__ import annotations
 
@@ -93,6 +100,11 @@ def bench_variant(name: str, config, run_dir: Path, warmup: int, steps: int, che
     config.checkpoint.every_steps = 0
     config.checkpoint.every_minutes = 0
     config.train.ema.enabled = False
+    # the bench runs the first phase's first warmup + steps updates and nothing else: the trainer's data budget
+    # check (and the schedule) see that run, so a small packed set (the GPU test's subset) passes the check
+    config.train.phases = config.train.phases[:1]
+    config.train.phases[0].steps = max(warmup + steps, 1)
+    config.train.max_steps = config.train.phases[0].steps
     phase = config.train.phases[0]
     started = time.perf_counter()
     trainer = RepoTrainer(config)
@@ -105,8 +117,95 @@ def bench_variant(name: str, config, run_dir: Path, warmup: int, steps: int, che
     trainable = [p for p in trainer.model.parameters() if p.requires_grad]
     trainer.model.train()
     updates, losses = [], []
+    compile_counts = None
+    if config.train.compile:
+        import torch._dynamo as dynamo
+
+        from ncm_train.benchmark import _CompileCounts
+
+        dynamo.reset()
+        compile_counts = _CompileCounts()
+        compile_counts.start()
+    try:
+        _timed_updates(trainer, config, device, warmup + steps, batch_size, accumulation, checkpointing, trainable,
+                       updates, losses)
+    finally:
+        counts = compile_counts.stop() if compile_counts is not None else {}
+    timed = updates[warmup:] or updates
+    median = statistics.median(u["update"] for u in timed)
+    sequences = int(phase.global_batch_size)
+    length = int(phase.seq_len)
+    micro_steps = accumulation
+    # one micro-step of model work: the update without its optimizer step and without the host batch (prefetched in
+    # training), per micro-batch; a training update is accumulation x this + optimizer + EMA (summarise.py)
+    micro = statistics.median((u["update"] - u["optimizer"] - u["data"]) / micro_steps for u in timed)
+    result = {
+        "variant": name,
+        "device": str(device),
+        "model": f"{config.model.n_layer}x{config.model.n_embd}",
+        "seq_len": length,
+        "batch_size": batch_size,
+        "accumulation": accumulation,
+        "global_batch_size": sequences,
+        "attention": trainer.attention,
+        "checkpointing": checkpointing,
+        "compile": bool(config.train.compile),
+        "precision": trainer.precision.name,
+        "updates_timed": len(timed),
+        "update_s": median,
+        "update_times_s": [u["update"] for u in updates],
+        "first_update_s": updates[0]["update"],
+        "compile_s": max(updates[0]["update"] - median, 0.0),
+        "build_s": build_s,
+        "tokens_per_s": sequences * length / median,
+        "windows_per_s": sequences * length / trainer.window / median,
+        "sequences_per_s": sequences / median,
+        **{f"{section}_ms": 1000 * statistics.mean(u[section] for u in timed) / micro_steps
+           for section in SECTIONS if section not in ("optimizer", "data")},
+        "data_ms": 1000 * statistics.median(u["data"] for u in timed) / micro_steps,
+        "micro_step_ms": 1000 * micro,
+        "optimizer_ms": 1000 * statistics.median(u["optimizer"] for u in timed),
+        "data_share": statistics.median(u["data"] for u in timed) / median,
+        "last_loss": losses[-1],
+        **counts,
+        **_peak_memory(device),
+    }
+    result["ema_ms"] = ema_update_ms(trainer.model)
+    if check_grads:
+        try:
+            result["grad_max_rel"] = gradient_check(trainer, checkpointing)
+        except Exception as error:  # noqa: BLE001 - the timing above stays the variant's result
+            kind = "out of memory" if "out of memory" in str(error).lower() else type(error).__name__
+            result["grad_check_error"] = f"{kind}: {error}"[:2000]
+            trainer.optimizer.zero_grad(set_to_none=True)
+    return result
+
+
+def ema_update_ms(model) -> float | None:
+    """One weight-EMA update as training runs it (`train.ema.device: cpu`, the M3 configs): the average in host
+    memory, updated from the device weights after every optimizer step. Its time is added to each projected update.
+    None when it cannot run (host memory)."""
+    from ncm_train.weight_ema import WeightEma
+
+    try:
+        ema = WeightEma(model, 0.999, True, "cpu")
+        ema.update(model)  # the first one may allocate
+        _sync(next(model.parameters()).device)
+        start = time.perf_counter()
+        ema.update(model)
+        _sync(next(model.parameters()).device)
+        elapsed = time.perf_counter() - start
+    except (RuntimeError, MemoryError):
+        return None
+    del ema
+    return 1000 * elapsed
+
+
+def _timed_updates(trainer, config, device, count, batch_size, accumulation, checkpointing, trainable, updates,
+                   losses) -> None:
+    """`count` updates, each timed by parts (module docstring), appended to `updates` (and their losses)."""
     with trainer.training_settings():
-        for step in range(warmup + steps):
+        for step in range(count):
             times = dict.fromkeys(SECTIONS, 0.0)
             timings: dict = {}
             _sync(device)
@@ -138,50 +237,21 @@ def bench_variant(name: str, config, run_dir: Path, warmup: int, steps: int, che
             times["codes"], times["layout"] = timings.get("codes_s", 0.0), timings.get("layout_s", 0.0)
             times["update"] = time.perf_counter() - update_start
             updates.append(times)
-    timed = updates[warmup:] or updates
-    median = statistics.median(u["update"] for u in timed)
-    sequences = int(phase.global_batch_size)
-    length = int(phase.seq_len)
-    micro_steps = accumulation
-    result = {
-        "variant": name,
-        "device": str(device),
-        "model": f"{config.model.n_layer}x{config.model.n_embd}",
-        "seq_len": length,
-        "batch_size": batch_size,
-        "accumulation": accumulation,
-        "global_batch_size": sequences,
-        "attention": trainer.attention,
-        "checkpointing": checkpointing,
-        "compile": bool(config.train.compile),
-        "precision": trainer.precision.name,
-        "updates_timed": len(timed),
-        "update_s": median,
-        "first_update_s": updates[0]["update"],
-        "compile_s": max(updates[0]["update"] - median, 0.0),
-        "build_s": build_s,
-        "tokens_per_s": sequences * length / median,
-        "windows_per_s": sequences * length / trainer.window / median,
-        "sequences_per_s": sequences / median,
-        **{f"{section}_ms": 1000 * statistics.mean(u[section] for u in timed) / micro_steps
-           for section in SECTIONS if section != "optimizer"},
-        "optimizer_ms": 1000 * statistics.mean(u["optimizer"] for u in timed),
-        "data_share": statistics.mean(u["data"] for u in timed) / median,
-        "last_loss": losses[-1],
-        **_peak_memory(device),
-    }
-    if check_grads:
-        result["grad_max_rel"] = gradient_check(trainer, checkpointing)
-    return result
 
 
 def gradient_check(trainer, checkpointing: str) -> float:
     """The largest gradient difference (relative to each parameter's largest gradient) of one micro-batch between the
     trainer's path (its forward model, attention and checkpointing) and the eager reference (the model itself, flex on
     CUDA, dense elsewhere, no checkpointing)."""
+    reference = "flex" if trainer.device.type == "cuda" else "dense"
+    if reference == "flex":
+        # the compiled FlexAttention kernel for the uncompiled reference model; `RepoTrainer.build` installs it only
+        # for flex variants, and without it a split variant's reference would materialise every score (N^2)
+        from ncm_train import repo_trainer
+
+        repo_trainer._use_compiled_flex()
     batch_size, _ = trainer.batch_plan(0)
     batch = RepoBatch.from_tensors(batch_to(trainer.host_batch(0, 0, batch_size), trainer.device))
-    reference = "flex" if trainer.device.type == "cuda" else "dense"
     gradients = []
     for model, attention, mode in ((trainer.forward_model, trainer.attention, checkpointing),
                                    (trainer.model, reference, "off")):
@@ -270,6 +340,10 @@ def format_row(record: dict) -> str:
         return f"[m3-bench] {record['variant']}: {record['error']}"
     memory = record.get("peak_allocated_gb", record.get("peak_rss_gb"))
     grads = f" | grads {record['grad_max_rel']:.1e}" if "grad_max_rel" in record else ""
+    if record.get("recompiles") or record.get("graph_breaks"):
+        grads += f" | recompiles {record['recompiles']} graph breaks {record['graph_breaks']}"
+    if "grad_check_error" in record:
+        grads = f" | grad check failed: {record['grad_check_error'][:80]}"
     return (f"[m3-bench] {record['variant']}: {record['model']} seq {record['seq_len']} b{record['batch_size']}"
             f"x{record['accumulation']} {record['attention']}/{record['checkpointing']}"
             f"{'/compiled' if record['compile'] else ''} | {record['tokens_per_s']:,.0f} tok/s "

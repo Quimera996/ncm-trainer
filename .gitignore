@@ -34,3 +34,9 @@ release/
 
 # Scratch folders made by tempfile in the working directory (tools, ad hoc checks).
 /tmp*/
+
+# GPU test results copied back and pack_code.sh / data_subset.py outputs (scripts/m3_gpu_test/).
+/results/
+*.bundle
+*.bundle.commit
+subset*.txt
