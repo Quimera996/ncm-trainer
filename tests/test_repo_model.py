@@ -14,6 +14,7 @@ import torch
 from omegaconf import OmegaConf
 
 from conftest import CODEBOOK, LEVELS, VOCAB, WINDOW
+from ncm_train import repo_model
 from ncm_train.repo_layout import ABSENT, build_layout, pretraining_layout
 from ncm_train.repo_model import (
     CONTEXT_EMBEDDING,
@@ -343,6 +344,65 @@ def test_state_dict_uses_upstream_names_and_holds_no_compressor(vqvae):
             "lvl_1L"} <= keys
     assert not any(key.startswith(("vqvae", "encoder", "vq.")) for key in keys)
     assert not any(key.startswith(("rope_", "attn_mask")) for key in keys)
+
+
+# --- compressor on a GPU ---------------------------------------------------------------------------------------------
+
+# The trainer and the runtime hand the model a compressor already on the GPU. MPS stands in for CUDA on a Mac.
+ACCELERATORS = [pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")),
+                pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no MPS"))]
+
+
+def vqvae_on(device: str):
+    torch.manual_seed(0)
+    model = build_vqvae(TINY_VQVAE).eval().to(device)
+    model.requires_grad_(False)
+    return model
+
+
+def devices_of(module: torch.nn.Module) -> set[str]:
+    return {tensor.device.type for tensor in [*module.parameters(), *module.buffers()]}
+
+
+@pytest.mark.parametrize("device", ACCELERATORS)
+def test_model_builds_on_a_compressor_on_the_gpu(device, monkeypatch):
+    """Upstream's constructor mixes the compressor's weights with its own new CPU ones: the build runs with the
+    compressor on the CPU and puts it back. The context embedding re-init works across devices too (the trainer
+    calls it before moving the model)."""
+    vqvae = vqvae_on(device)
+    seen = []
+
+    def recording(compressor, block):
+        seen.append(devices_of(compressor))
+        return real(compressor, block)
+
+    real = repo_model.build_generator
+    monkeypatch.setattr(repo_model, "build_generator", recording)
+    model = build_repo_model(vqvae, tiny_model_block())
+    assert seen == [{"cpu"}]
+    assert devices_of(vqvae) == {device}
+    model.init_context_from_compressor()  # model on the CPU, compressor on the GPU
+    model.to(device)
+    model.init_context_from_compressor()
+    projection = model.transformer.wte
+    expected = vqvae.encoder.wte.weight @ projection.weight.t() + projection.bias
+    assert torch.allclose(model.ctx_wte.weight, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", ACCELERATORS)
+def test_compressor_goes_back_to_the_gpu_when_the_build_fails(device, monkeypatch):
+    vqvae = vqvae_on(device)
+    seen = []
+
+    def failing(compressor, block):
+        seen.append(devices_of(compressor))
+        raise RuntimeError("build failed")
+
+    monkeypatch.setattr(repo_model, "build_generator", failing)
+    with pytest.raises(RuntimeError, match="build failed"):
+        build_repo_model(vqvae, tiny_model_block())
+    assert seen == [{"cpu"}]
+    assert devices_of(vqvae) == {device}
 
 
 # --- model block -----------------------------------------------------------------------------------------------------

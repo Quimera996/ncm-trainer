@@ -131,9 +131,10 @@ class _PerSequenceRope:
 
 
 class NcmRepoModel(torch.nn.Module):
-    """The `ncm-repo` generator on a frozen compressor (`vqvae`, weights already loaded and on the target device:
-    the tied heads copy its codebooks and the context embedding is initialised from its token embedding at
-    construction). `config`: the ncm-repo model block (`complete_model_block`)."""
+    """The `ncm-repo` generator on a frozen compressor (`vqvae`, weights already loaded: the tied heads copy its
+    codebooks and the context embedding is initialised from its token embedding at construction). The model is built
+    on the CPU wherever the compressor is: move it with `.to(device)`. `config`: the ncm-repo model block
+    (`complete_model_block`)."""
 
     def __init__(self, vqvae: torch.nn.Module, config):
         super().__init__()
@@ -145,7 +146,18 @@ class NcmRepoModel(torch.nn.Module):
         if levels[-1] != window:
             raise ValueError(f"{ARCH} needs the finest level to hold one code per token: levels end at {levels[-1]}, "
                              f"the window is {window} tokens")
-        upstream = build_generator(vqvae, upstream_model_block(self.config))
+        # Upstream's constructor mixes the compressor's weights with its own new, CPU-made ones (the context
+        # embedding's init_from_vqvae): it is built with the compressor on the CPU, which is then put back.
+        # (A meta compressor, for counting parameters, stays where it is: meta tensors cannot move.)
+        vqvae_device = next(vqvae.parameters()).device
+        move = vqvae_device.type not in ("cpu", "meta")
+        if move:
+            vqvae.to("cpu")
+        try:
+            upstream = build_generator(vqvae, upstream_model_block(self.config))
+        finally:
+            if move:
+                vqvae.to(vqvae_device)
         # A tuple keeps the frozen compressor out of the module tree and the state dict, as upstream does.
         self.vqvae_local = (vqvae,)
         self.levels = tuple(levels)
@@ -301,7 +313,7 @@ class NcmRepoModel(torch.nn.Module):
         (e.g. `train.init: normal`) or loads another compressor."""
         source = self.vqvae_local[0].encoder.wte.weight
         projection = self.transformer.wte
-        weights = source.to(projection.weight.dtype) @ projection.weight.t()
+        weights = source.to(device=projection.weight.device, dtype=projection.weight.dtype) @ projection.weight.t()
         if projection.bias is not None:
             weights = weights + projection.bias
         rows = min(weights.shape[0], self.ctx_wte.weight.shape[0])
