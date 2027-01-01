@@ -25,7 +25,8 @@ Kernels (`kernel`):
            backward: the tests compare this path with FlexAttention and the dense reference
     cuda   torch's memory-efficient attention op with an additive bias and its log-sum-exp
            (`_scaled_dot_product_efficient_attention`) and its backward. NOT run on CPU: the first GPU test checks it
-           against FlexAttention (`ncm-train m3-bench --check-grads`)
+           against FlexAttention (`ncm-train m3-bench --check-grads`); the tests check its calls on CPU against
+           stand-ins that read the inputs like the CUDA kernel
     math   the same two functions written out in plain tensor ops (any device; the reference the tests also use)
     auto   cuda on CUDA, cpu on the CPU, math elsewhere (MPS)
 
@@ -205,7 +206,10 @@ def _cuda_backward(dout, q, k, v, out, lse, bias, scale, state):  # pragma: no c
     seed, offset, padded = state
     lse = lse.float()
     if padded > lse.shape[-1]:
-        lse = torch.nn.functional.pad(lse, (0, padded - lse.shape[-1]))
+        lse = torch.nn.functional.pad(lse, (0, padded - lse.shape[-1]), value=float("inf"))
+    # the kernel reads `out` with a row stride of heads * dim, whatever its strides (kernel_backward.h o_strideM()):
+    # it must be in [B, M, H, K] memory, as the forward returns it. The merged output is [B, H, M, K] memory.
+    out = out.transpose(1, 2).contiguous().transpose(1, 2)
     grads = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
         dout.contiguous(), q, k, v, _cuda_bias(q, k, bias), out, lse.contiguous(), seed, offset, 0.0,
         [True, True, True, False], False, scale=scale)

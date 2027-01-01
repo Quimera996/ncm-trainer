@@ -267,3 +267,101 @@ def test_dead_rows_with_large_scores_do_not_poison_gradients():
     out = split_attention(q, k, v, plan, "math")
     out.sum().backward()
     assert all(torch.isfinite(t.grad).all() for t in (q, k, v))
+
+
+# --- the CUDA kernel's calling contract, on CPU (torch's mem-efficient attention ops replaced by a stand-in) ---------
+
+
+def _check_aligned(name, tensor, dims):
+    """check_supported of torch's mem-efficient kernels (mem_eff_attention/kernel_backward.h): 16-byte aligned
+    pointers and strides (strides of size-1 dimensions skipped, as the kernel does), strides to 8 elements (the BF16
+    kernel's requirement) whatever the dtype here."""
+    align = 8
+    assert tensor.data_ptr() % 16 == 0, f"{name} pointer not aligned"
+    for dim in dims:
+        assert tensor.shape[dim] <= 1 or tensor.stride(dim) % align == 0, f"{name} stride {dim} not aligned"
+
+
+def _check_bias(bias, q_t, k_t):
+    batch, rows, heads, _ = q_t.shape
+    assert bias.dim() == 4 and tuple(bias.shape) == (batch, heads, rows, k_t.shape[1])
+    assert bias.dtype == q_t.dtype and bias.stride(3) == 1
+    _check_aligned("bias", bias, (0, 1, 2))
+
+
+def _fake_efficient_forward(q, k, v, bias, compute_lse, dropout_p=0.0, causal=False, *, scale=None):
+    """torch's `_scaled_dot_product_efficient_attention` on CPU: the output is a [B, H, M, K] view of [B, M, H, K]
+    memory and the log-sum-exp is FP32, padded to a multiple of 32 rows (the padding is garbage)."""
+    from ncm_train.repo_attention import _math_forward
+
+    assert compute_lse and dropout_p == 0.0 and not causal
+    q_t, k_t, v_t = (t.transpose(1, 2) for t in (q, k, v))
+    for name, tensor in (("q", q_t), ("k", k_t), ("v", v_t)):
+        _check_aligned(name, tensor, (0, 1, 2))
+    _check_bias(bias, q_t, k_t)
+    out, lse, _ = _math_forward(q, k, v, bias, scale)
+    batch, heads, rows, _ = q.shape
+    memory = torch.empty(batch, rows, heads, v.shape[-1], dtype=q.dtype)
+    memory.copy_(out.transpose(1, 2))
+    padded = torch.full((batch, heads, -(-rows // 32) * 32), float("nan"), dtype=torch.float32)
+    padded[..., :rows] = lse
+    return memory.transpose(1, 2), padded, torch.zeros((), dtype=torch.long), torch.zeros((), dtype=torch.long)
+
+
+def _fake_efficient_backward(dout, q, k, v, bias, out, lse, seed, offset, dropout_p, grad_input_mask, causal=False,
+                             *, scale=None):
+    """torch's `_scaled_dot_product_efficient_attention_backward` on CPU, reading its inputs the way the CUDA kernel
+    does: q, k, v, dO, bias and the log-sum-exp by their strides, but the output with the row stride the kernel
+    assumes (`o_strideM() = head_dim_value * num_heads`: [B, M, H, K] memory). A tensor laid out otherwise is read
+    out of its storage (as_strided raises: on the GPU, an illegal memory access) or read wrong."""
+    from ncm_train.repo_attention import _math_backward
+
+    assert dropout_p == 0.0 and not causal and list(grad_input_mask) == [True, True, True, False]
+    q_t, k_t, v_t, dout_t, out_t = (t.transpose(1, 2) for t in (q, k, v, dout, out))
+    for name, tensor in (("q", q_t), ("k", k_t), ("v", v_t)):
+        _check_aligned(name, tensor, (0, 1, 2))
+    for name, tensor in (("out", out_t), ("grad_out", dout_t)):
+        assert tensor.data_ptr() % 16 == 0, f"{name} pointer not aligned"
+    _check_bias(bias, q_t, k_t)
+    batch, rows, heads, width = out_t.shape
+    assert lse.dtype == torch.float32 and lse.dim() == 3 and lse.shape[:2] == (batch, heads)
+    assert lse.shape[2] >= -(-rows // 32) * 32 and lse.stride(2) == 1
+    assert heads <= 1 or lse.stride(1) % 8 == 0, "LSE is not correctly aligned (strideH)"
+    assert batch <= 1 or lse.stride(0) % 8 == 0, "LSE is not correctly aligned (strideB)"
+    out_read = torch.as_strided(out, (batch, rows, heads, width), (out_t.stride(0), heads * width, out_t.stride(2), 1),
+                                out.storage_offset())
+    lse_read = torch.as_strided(lse, (batch, heads, rows), (lse.stride(0), lse.stride(1), 1), lse.storage_offset())
+    dq, dk, dv = _math_backward(dout, q, k, v, out_read.transpose(1, 2), lse_read, bias, scale, None)
+    grads = [torch.empty(t.shape[0], t.shape[2], t.shape[1], t.shape[3], dtype=t.dtype) for t in (q, k, v)]
+    for grad, value in zip(grads, (dq, dk, dv), strict=True):
+        grad.copy_(value.transpose(1, 2))
+    return grads[0].transpose(1, 2), grads[1].transpose(1, 2), grads[2].transpose(1, 2), torch.empty(0)
+
+
+@pytest.mark.parametrize("chunk", [5, 33, 64, 4096])
+def test_cuda_kernel_calls_keep_the_efficient_attention_contract(monkeypatch, chunk):
+    """The `cuda` kernel's calls, with the mem-efficient ops replaced by CPU stand-ins that check their inputs like the
+    CUDA kernel and read them with its strides, give the math kernel's outputs and gradients (FP32): the output
+    passed to the backward must be in [B, M, H, K] memory, the layout the forward returns it in."""
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention", _fake_efficient_forward)
+    monkeypatch.setattr(torch.ops.aten, "_scaled_dot_product_efficient_attention_backward", _fake_efficient_backward)
+    rng = np.random.default_rng(chunk)
+    for index in range(4):
+        if index % 2:
+            layout = random_pair_layout(rng, batch=2, raw_length=int(rng.integers(20, 50)), windows=3)
+        else:
+            layout = random_pretraining_layout(rng, batch=2, windows=4)
+        plan = SplitPlan.from_layout(layout, chunk)
+        q, k, v = attention_inputs(layout, heads=3, dim=16, seed=index, dtype=torch.float32)
+        weights = torch.randn(q.shape, generator=torch.Generator().manual_seed(70 + index))
+        results = {}
+        for kernel in ("math", "cuda"):
+            for tensor in (q, k, v):
+                tensor.grad = None
+            out = split_attention(q, k, v, plan, kernel)
+            (out * weights).sum().backward()
+            results[kernel] = (out.detach(), [tensor.grad.clone() for tensor in (q, k, v)])
+        assert (results["cuda"][0] - results["math"][0]).abs().max().item() <= 1e-5
+        for cuda_grad, math_grad in zip(results["cuda"][1], results["math"][1], strict=True):
+            assert torch.isfinite(cuda_grad).all()
+            assert (cuda_grad - math_grad).abs().max().item() <= 1e-4 * max(math_grad.abs().max().item(), 1e-6)
