@@ -43,6 +43,7 @@ Everything the host needs goes into a private Hugging Face dataset repo before r
 | `m3/env/wheels/` | every wheel for both lists and their dependencies, Linux x86_64, CPython 3.12 |
 | `m3/packed/` | the packed data, the layout `run_all.sh --data` reads |
 | `m3/code/ncm-trainer.bundle` | `pack_code.sh` output (branch `gpu-test`) |
+| `m3/tokenizer/` | the 32k BPE files (`bpe_vocab_32768.pickle`, `bpe_merges_32768.pickle`, ...); linked as `data/m3/tokenizer` in the checkout |
 | `m3/code/host_setup_hf.sh` | a copy of `scripts/m3_gpu_test/host_setup_hf.sh`, so the host can fetch it |
 | `m3/code/ncm-upstream.bundle` | optional: upstream NCM with the pinned commit; without it `scripts/setup.sh` clones from GitHub |
 

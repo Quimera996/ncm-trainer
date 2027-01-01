@@ -5,7 +5,8 @@
 #   bash host_setup_hf.sh --repo OWNER/NAME [--code] [--env] [--data] [options]
 #
 #   --repo ID          the dataset repo (or NCM_HF_REPO)
-#   --code             fetch <root>/code and clone or update the checkout from ncm-trainer.bundle
+#   --code             fetch <root>/code and clone or update the checkout from ncm-trainer.bundle; fetch
+#                      <root>/tokenizer, linked as <checkout>/data/m3/tokenizer (the compressor config reads it)
 #   --env              system packages, uv, Python 3.12, fetch <root>/env, the venv from the wheelhouse only,
 #                      upstream NCM at the pinned commit, the GPU check
 #   --data             fetch <root>/packed; WORK/packed links to it (run_all.sh's default --data)
@@ -346,6 +347,20 @@ install_packages() {  # apt-get install the tools that are missing (gcc -> build
   run $sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $packages
 }
 
+link_fetched() {  # link_fetched TARGET LINK HINT: LINK points at the fetched TARGET; a real folder there is kept
+  local target="$1" link="$2"
+  if [ "$link" = "$target" ]; then
+    :
+  elif [ -L "$link" ]; then
+    run ln -sfn "$target" "$link"
+  elif [ -e "$link" ]; then
+    echo "WARNING: $link is a real folder, not the fetched data: $3"
+  else
+    run mkdir -p "$(dirname "$link")"
+    run ln -s "$target" "$link"
+  fi
+}
+
 ensure_uv() {
   if ! command -v uv >/dev/null 2>&1 && [ -x "$HOME/.local/bin/uv" ]; then export PATH="$HOME/.local/bin:$PATH"; fi
   if ! command -v uv >/dev/null 2>&1; then
@@ -389,6 +404,16 @@ if [ "$DO_CODE" = 1 ]; then
     echo "no bundle in the repo: using the checkout at $CHECKOUT"
   else
     die "no $HF_ROOT/code/ncm-trainer.bundle in the repo and no checkout at $CHECKOUT"
+  fi
+  status=0
+  fetch tokenizer || status=$?
+  if [ "$status" = 3 ]; then
+    echo "WARNING: no $HF_ROOT/tokenizer in the repo: the compressor config reads data/m3/tokenizer"
+  elif [ "$status" != 0 ]; then
+    die "fetching the tokenizer failed"
+  else
+    link_fetched "$DIR/$HF_ROOT/tokenizer" "$CHECKOUT/data/m3/tokenizer" \
+      "check it holds the same files as $DIR/$HF_ROOT/tokenizer"
   fi
   [ "$DRY" = 1 ] || echo "code at $(git -C "$CHECKOUT" rev-parse HEAD 2>/dev/null || echo "$CHECKOUT (not a git checkout)")"
   step_done
@@ -434,18 +459,8 @@ fi
 if [ "$DO_DATA" = 1 ]; then
   step data
   fetch packed
-  link="$WORK/packed"
-  target="$DIR/$HF_ROOT/packed"
-  if [ "$link" = "$target" ]; then
-    :
-  elif [ -L "$link" ]; then
-    run ln -sfn "$target" "$link"
-  elif [ -e "$link" ]; then
-    echo "WARNING: $link is a real folder, not the fetched data: pass run_all.sh --data $target"
-  else
-    run ln -s "$target" "$link"
-  fi
-  echo "data: $target"
+  link_fetched "$DIR/$HF_ROOT/packed" "$WORK/packed" "pass run_all.sh --data $DIR/$HF_ROOT/packed"
+  echo "data: $DIR/$HF_ROOT/packed"
   step_done
 fi
 

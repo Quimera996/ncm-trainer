@@ -215,6 +215,35 @@ def test_files_without_a_record_are_verified_not_fetched(hub, tmp_path):
     assert "5 already here" in run(data_args(tmp_path), tmp_path, hub.endpoint).stdout
 
 
+def test_code_brings_the_tokenizer_and_links_it(hub, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(source)]
+    subprocess.run([*git, "init", "-q", "-b", "gpu-test"], check=True)
+    (source / "pyproject.toml").write_text("[project]\nname = 'x'\n")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+    subprocess.run([*git, "bundle", "create", "-q", str(tmp_path / "x.bundle"), "gpu-test"], check=True)
+    hub.files["m3/code/ncm-trainer.bundle"] = (tmp_path / "x.bundle").read_bytes()
+    tokenizer = {"bpe_vocab_32768.pickle": b"\x80vocab" * 3000, "bpe_merges_32768.pickle": b"merges",
+                 "tokenizer.json": b"{}", "ncm-config.yaml": b"a: 1\n", "train.json": b"{}"}
+    hub.files.update({f"m3/tokenizer/{name}": data for name, data in tokenizer.items()})
+    args = ["--repo", REPO, "--code", "--work", str(tmp_path / "work"), "--python", sys.executable]
+
+    result = run(args, tmp_path, hub.endpoint)
+    assert result.returncode == 0, result.stderr
+    link = tmp_path / "work" / "ncm-trainer" / "data" / "m3" / "tokenizer"
+    assert link.is_symlink() and link.resolve() == (tmp_path / "work" / "hf" / "m3" / "tokenizer").resolve()
+    assert {p.name: p.read_bytes() for p in link.iterdir()} == tokenizer
+    assert (link.parents[2] / "pyproject.toml").is_file()
+
+    link.unlink()
+    link.mkdir()   # a real folder there is kept, with a warning
+    again = run(args, tmp_path, hub.endpoint)
+    assert again.returncode == 0, again.stderr
+    assert "is a real folder" in again.stdout and not link.is_symlink()
+
+
 def test_a_stale_part_and_a_changed_file_are_fetched_again(hub, tmp_path):
     assert run(data_args(tmp_path), tmp_path, hub.endpoint).returncode == 0
     # both files change on the Hub, same sizes; a part of some other version lies around
@@ -338,7 +367,7 @@ def test_dry_run_installs_from_the_wheelhouse_only(tmp_path):
     for command in installs:
         assert command.startswith("+ uv pip install --offline --no-index --find-links " + wheels)
     assert installs[1].endswith("--no-deps -e " + str(tmp_path / "home" / "m3test" / "ncm-trainer"))
-    for fetched in ("m3/code", "m3/env", "m3/packed"):
+    for fetched in ("m3/code", "m3/tokenizer", "m3/env", "m3/packed"):
         assert any(c.startswith(f"+ fetch {fetched} ") for c in commands), fetched
     assert any("uv run --offline" in c for c in commands)   # run_all.sh's `uv run` must need nothing
     assert any("gpu_check.py" in c for c in commands) and "EXPECT_SM=sm_120" in out
