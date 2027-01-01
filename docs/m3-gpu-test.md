@@ -31,6 +31,51 @@ uv run python scripts/m3_gpu_test/data_subset.py --packed <packed> --out subset.
 - The dry run skips the CUDA-only parts (GPU check, the flex variant fails alone and the others run).
 - Tests: `uv run pytest -q tests/test_m3_gpu_test.py tests/test_repo_trainer.py`.
 
+### Staging on Hugging Face first
+
+Everything the host needs goes into a private Hugging Face dataset repo before renting. The host then pulls it at
+100+ MB/s. Nothing is installed from PyPI and nothing is uploaded from home while the GPU is billed.
+
+| Path in the repo | What |
+|---|---|
+| `m3/env/requirements.txt` | `uv export --frozen --all-extras --group dev --no-hashes --no-emit-project`, plus `huggingface_hub==2.9.0` |
+| `m3/env/wheels/` | every wheel for that list, Linux x86_64, CPython 3.12; plus `huggingface_hub`, `hatchling` and `editables` with their dependencies (`pip install -e .` builds offline) |
+| `m3/packed/` | the packed data, the layout `run_all.sh --data` reads |
+| `m3/code/ncm-trainer.bundle` | `pack_code.sh` output (branch `gpu-test`) |
+| `m3/code/host_setup_hf.sh` | a copy of `scripts/m3_gpu_test/host_setup_hf.sh`, so the host can fetch it |
+| `m3/code/ncm-upstream.bundle` | optional: upstream NCM with the pinned commit; without it `scripts/setup.sh` clones from GitHub |
+
+```sh
+# on a Linux x86_64 machine, in the repo: the wheelhouse
+mkdir -p staging/m3/env staging/m3/code
+uv export --frozen --all-extras --group dev --no-hashes --no-emit-project > staging/m3/env/requirements.txt
+echo 'huggingface_hub==2.9.0' >> staging/m3/env/requirements.txt
+uvx --python 3.12 pip wheel --no-deps -r staging/m3/env/requirements.txt -w staging/m3/env/wheels
+uvx --python 3.12 pip wheel huggingface_hub==2.9.0 hatchling editables -w staging/m3/env/wheels
+# code, data, then one upload (resumable)
+cp -al <packed> staging/m3/packed    # hard links, no second copy
+bash scripts/m3_gpu_test/pack_code.sh staging/m3/code/ncm-trainer.bundle
+cp scripts/m3_gpu_test/host_setup_hf.sh staging/m3/code/
+hf upload-large-folder <repo> staging --repo-type dataset --private
+```
+
+After renting (section 2), this replaces sections 3 and 4. On the host, inside tmux (`tmux new -s setup`):
+
+```sh
+read -rsp 'HF token: ' HF_TOKEN; export HF_TOKEN; cd ~
+printf 'Authorization: Bearer %s\n' "$HF_TOKEN" | curl -fsSL -H @- -o host_setup_hf.sh \
+  https://huggingface.co/datasets/<repo>/resolve/main/m3/code/host_setup_hf.sh
+bash host_setup_hf.sh --repo <repo> 2>&1 | tee setup.log     # ~10 min, data included
+```
+
+- It installs system tools, uv and Python 3.12, clones the bundle to `~/m3test/ncm-trainer`, builds `.venv` from the
+  wheelhouse only (`--offline --no-index`: a missing wheel fails here), checks that `uv run` needs nothing more,
+  clones upstream NCM, fetches the data to `~/m3test/hf/m3/packed` (`~/m3test/packed` links to it), then runs the GPU
+  check. Times per step at the end.
+- Parts: `--code`, `--env`, `--data`. A re-run fetches only what is missing. `--expect-sm sm_120` refuses a wrong
+  GPU. `--dry-run` prints the commands.
+- Then section 5.
+
 ## 2. Choose the offer
 
 ```sh
