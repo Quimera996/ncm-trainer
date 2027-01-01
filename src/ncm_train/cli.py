@@ -224,6 +224,28 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--ruby", default="ruby", help="the Ruby binary (>= 3.4, with Prism)")
     gate.add_argument("--out", help="write the summary as JSON")
     gate.add_argument("--per-file", help="write one JSON line per file (scores, no text)")
+    repo_eval = commands.add_parser(
+        "repo-eval", help="ncm-repo models: target-window cross-entropy of a repo-completion set per context "
+                          "(none, same file, 1k .. 8k of repo, unrelated control, related file), with paired "
+                          "bootstrap intervals")
+    repo_eval.add_argument("--set", required=True, help="the set directory (manifest.json, tokens.npy, targets.jsonl)")
+    repo_eval.add_argument("--checkpoint-dir", action="append", required=True,
+                           help="export directory of an ncm-repo model; repeat to compare checkpoints (the first is "
+                                "the reference, e.g. the end of the 2k phase)")
+    repo_eval.add_argument("--label", action="append", help="a name per --checkpoint-dir (default: its folder name)")
+    repo_eval.add_argument("--out", required=True, help="folder for report.json, report.md and per_target.jsonl")
+    repo_eval.add_argument("--contexts", help="comma-separated context names (default: all the set has)")
+    repo_eval.add_argument("--limit", type=int, help="only the first N targets (smoke runs)")
+    repo_eval.add_argument("--targets", default="targets.jsonl",
+                           help="the set's target list (default %(default)s; the set may hold others, e.g. targets "
+                                "whose window is in the training data, for a separate report)")
+    repo_eval.add_argument("--batch-size", type=int, default=1, help="streams of one length run together")
+    repo_eval.add_argument("--device", default="auto")
+    repo_eval.add_argument("--precision", default="fp32", choices=["fp32", "bf16"])
+    repo_eval.add_argument("--bootstrap", type=int, default=10000, help="bootstrap resamples")
+    repo_eval.add_argument("--seed", type=int, default=0, help="bootstrap seed")
+    repo_eval.add_argument("--no-greedy", dest="greedy", action="store_false",
+                           help="skip the greedy windows (token accuracy, exact line, edit similarity, identifiers)")
 
     from ncm_train.ruby_eval.cli import add_parser as add_ruby_eval
 
@@ -399,6 +421,18 @@ def _run(args: argparse.Namespace) -> None:
             Path(args.out).write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     elif args.command == "compressor-gate":
         _compressor_gate(args)
+    elif args.command == "repo-eval":
+        from ncm_train.repo_eval import run as run_repo_eval
+
+        if args.batch_size < 1 or args.bootstrap < 1 or (args.limit is not None and args.limit < 1):
+            raise SystemExit("ncm-train repo-eval: --batch-size, --bootstrap and --limit must be at least 1")
+        contexts = [name.strip() for name in args.contexts.split(",") if name.strip()] if args.contexts else None
+        try:
+            run_repo_eval(args.set, args.checkpoint_dir, args.out, labels=args.label, contexts=contexts,
+                          limit=args.limit, batch_size=args.batch_size, device=args.device, precision=args.precision,
+                          resamples=args.bootstrap, seed=args.seed, greedy=args.greedy, targets_file=args.targets)
+        except (FileNotFoundError, ValueError) as error:
+            raise SystemExit(f"ncm-train repo-eval: {error}") from error
     elif args.command == "ruby-eval":
         from ncm_train.ruby_eval.cli import run as run_ruby_eval
 
