@@ -38,8 +38,9 @@ Everything the host needs goes into a private Hugging Face dataset repo before r
 
 | Path in the repo | What |
 |---|---|
-| `m3/env/requirements.txt` | `uv export --frozen --all-extras --group dev --no-hashes --no-emit-project`, plus `huggingface_hub==2.9.0` |
-| `m3/env/wheels/` | every wheel for that list, Linux x86_64, CPython 3.12; plus `huggingface_hub`, `hatchling` and `editables` with their dependencies (`pip install -e .` builds offline) |
+| `m3/env/requirements.txt` | `uv export --frozen --all-extras --group dev --no-hashes --no-emit-project` |
+| `m3/env/extra.txt` | `huggingface_hub==2.9.0`, `hatchling`, `editables` (the last two: `pip install -e .` builds offline) |
+| `m3/env/wheels/` | every wheel for both lists and their dependencies, Linux x86_64, CPython 3.12 |
 | `m3/packed/` | the packed data, the layout `run_all.sh --data` reads |
 | `m3/code/ncm-trainer.bundle` | `pack_code.sh` output (branch `gpu-test`) |
 | `m3/code/host_setup_hf.sh` | a copy of `scripts/m3_gpu_test/host_setup_hf.sh`, so the host can fetch it |
@@ -49,13 +50,14 @@ Everything the host needs goes into a private Hugging Face dataset repo before r
 # on a Linux x86_64 machine, in the repo: the wheelhouse
 mkdir -p staging/m3/env staging/m3/code
 uv export --frozen --all-extras --group dev --no-hashes --no-emit-project > staging/m3/env/requirements.txt
-echo 'huggingface_hub==2.9.0' >> staging/m3/env/requirements.txt
+printf 'huggingface_hub==2.9.0\nhatchling\neditables\n' > staging/m3/env/extra.txt
 uvx --python 3.12 pip wheel --no-deps -r staging/m3/env/requirements.txt -w staging/m3/env/wheels
-uvx --python 3.12 pip wheel huggingface_hub==2.9.0 hatchling editables -w staging/m3/env/wheels
+uvx --python 3.12 pip wheel -r staging/m3/env/extra.txt -c staging/m3/env/requirements.txt -w staging/m3/env/wheels
 # code, data, then one upload (resumable)
 cp -al <packed> staging/m3/packed    # hard links, no second copy
 bash scripts/m3_gpu_test/pack_code.sh staging/m3/code/ncm-trainer.bundle
 cp scripts/m3_gpu_test/host_setup_hf.sh staging/m3/code/
+git -C <ncm checkout> bundle create "$PWD/staging/m3/code/ncm-upstream.bundle" --all   # optional
 hf upload-large-folder <repo> staging --repo-type dataset --private
 ```
 
@@ -72,7 +74,8 @@ bash host_setup_hf.sh --repo <repo> 2>&1 | tee setup.log     # ~10 min, data inc
   wheelhouse only (`--offline --no-index`: a missing wheel fails here), checks that `uv run` needs nothing more,
   clones upstream NCM, fetches the data to `~/m3test/hf/m3/packed` (`~/m3test/packed` links to it), then runs the GPU
   check. Times per step at the end.
-- Parts: `--code`, `--env`, `--data`. A re-run fetches only what is missing. `--expect-sm sm_120` refuses a wrong
+- Parts: `--code`, `--env`, `--data`. Every file is checked against the Hub's sha256 or git id; a re-run fetches only
+  what is missing or changed. A refused request or a full disk stops it at once. `--expect-sm sm_120` refuses a wrong
   GPU. `--dry-run` prints the commands.
 - Then section 5.
 
@@ -87,7 +90,7 @@ vastai show instance <instance id> --raw   # public_ipaddr, ports["22/tcp"][0].H
 
 - RTX 5090, one GPU, 32 GB.
 - `cuda_vers >= 13.0`: the driver's CUDA. The locked torch (2.15) is built with CUDA 13.2; an older driver cannot run it.
-- Disk >= 150 GB: the test needs ~20 GB; the rest is margin for a later run on the same host.
+- Disk >= 150 GB: the test needs ~30-40 GB (data, wheels, venv); the rest is margin for a later run on the same host.
 - Upload speed: good `inet_up` / `inet_down`; the data upload runs at the local upload speed anyway.
 - Image: any Ubuntu image with ssh (check the tag exists on the day); uv brings Python and torch. The CUDA toolkit
   in the image is not used.
