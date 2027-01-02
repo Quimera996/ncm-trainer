@@ -56,10 +56,11 @@ uvx --python 3.12 pip wheel --no-deps -r staging/m3/env/requirements.txt -w stag
 uvx --python 3.12 pip wheel -r staging/m3/env/extra.txt -c staging/m3/env/requirements.txt -w staging/m3/env/wheels
 # code, data, then one upload (resumable)
 cp -al <packed> staging/m3/packed    # hard links, no second copy
+cp -r <tokenizer dir> staging/m3/tokenizer
 bash scripts/m3_gpu_test/pack_code.sh staging/m3/code/ncm-trainer.bundle
 cp scripts/m3_gpu_test/host_setup_hf.sh staging/m3/code/
 git -C <ncm checkout> bundle create "$PWD/staging/m3/code/ncm-upstream.bundle" --all   # optional
-hf upload-large-folder <repo> staging --repo-type dataset --private
+hf upload <repo> staging . --repo-type dataset --private
 ```
 
 After renting (section 2), this replaces sections 3 and 4. On the host, inside tmux (`tmux new -s setup`):
